@@ -925,10 +925,13 @@ class Inkling2Attention(nn.Module):
             # Rows trimmed by different counts end at different columns; the
             # kernels mask only left padding, so shift short rows to one end.
             kv._align_row_ends()
-        ks, vs = kv.update_and_fetch(k, v)
-        ks, vs = kv._unwrap(ks), kv._unwrap(vs)
-        k = kv.key_codec.dequantize_rotated(ks, dtype)
-        v = kv.value_codec.dequantize_rotated(vs, dtype)
+        ks, _ = kv.update_and_fetch(k, v)
+        n = kv._unwrap(ks).norms.shape[2]
+        # Dequantize the whole allocated buffer, then slice: its shape only
+        # changes when the cache grows, so MLX reuses one buffer per size
+        # instead of caching a new one for every decode step.
+        k = kv.key_codec.dequantize_rotated(kv._unwrap(kv.keys), dtype)[:, :, :n]
+        v = kv.value_codec.dequantize_rotated(kv._unwrap(kv.values), dtype)[:, :, :n]
         q = kv.key_codec.prepare_queries(q).astype(q.dtype)
         left_padding = getattr(kv, "left_padding", None)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
