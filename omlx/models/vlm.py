@@ -248,6 +248,11 @@ class VLMModelAdapter(nn.Module):
         return getattr(self._language_model, "dense_kv_attention", False) is True
 
     @property
+    def quantized_kv_schemes(self) -> frozenset:
+        """Packed KV schemes the language model dequantizes as it reads them."""
+        return frozenset(getattr(self._language_model, "quantized_kv_schemes", ()))
+
+    @property
     def supports_skip_lm_head(self) -> bool:
         """Whether the wrapped official language model has a cache-only pass."""
         return self.model_type in _SKIP_LOGITS_MODEL_TYPES

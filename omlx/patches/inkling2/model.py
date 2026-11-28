@@ -48,6 +48,8 @@ _MXFP8 = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
 # ModelOpt NVFP4 tensor scale: amax / (FP8 E4M3 max * FP4 E2M1 max).
 _NVFP4_DENOMINATOR = 448.0 * 6.0
 _LONG_ATTENTION_MIN_KEYS = 32768
+# Packed KV formats the full-attention visits can keep (see ``_attend_packed``).
+QUANTIZED_KV_SCHEMES = frozenset({"affine8"})
 
 
 @dataclass
@@ -697,7 +699,16 @@ def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
 
 
+def _packed_kv(kv) -> bool:
+    """A rotated affine cache (oMLX ``affine8``): codes plus one scale per row."""
+    return getattr(kv, "quantization_scheme", None) in QUANTIZED_KV_SCHEMES
+
+
 def _trim_kv_rows(kv, extra) -> None:
+    if _packed_kv(kv):
+        # The batch cache tracks each row's written end and masks past it.
+        kv.trim_rows(extra)
+        return
     ends = [t + e for t, e in zip(_kv_tails(kv) or [0] * len(extra), extra)]
     common = min(ends)
     kv._idx -= common
@@ -871,6 +882,8 @@ class Inkling2Attention(nn.Module):
         )
 
     def attend(self, q, k, v, rel, sink, kv, state=None):
+        if kv is not None and _packed_kv(kv):
+            return self._attend_packed(q, k, v, rel, sink, kv)
         left_padding = tails = None
         if kv is not None:
             if _kv_tails(kv) is not None and not kernels.flash_decode_ok(q, k):
@@ -897,6 +910,45 @@ class Inkling2Attention(nn.Module):
             left_padding=left_padding,
             tails=tails,
         )
+
+    def _attend_packed(self, q, k, v, rel, sink, kv):
+        """Attention over a rotated affine cache, dequantized when read.
+
+        The cache stores keys and values rotated by an orthonormal transform.
+        Rotating the queries the same way leaves every score unchanged (the
+        relative bias and the sink logit never touch the keys), so the dense
+        kernels run on the rotated keys and values, and only the output is
+        rotated back.
+        """
+        dtype = v.dtype
+        if getattr(kv, "_row_ends", None) is not None:
+            # Rows trimmed by different counts end at different columns; the
+            # kernels mask only left padding, so shift short rows to one end.
+            kv._align_row_ends()
+        ks, vs = kv.update_and_fetch(k, v)
+        ks, vs = kv._unwrap(ks), kv._unwrap(vs)
+        k = kv.key_codec.dequantize_rotated(ks, dtype)
+        v = kv.value_codec.dequantize_rotated(vs, dtype)
+        q = kv.key_codec.prepare_queries(q).astype(q.dtype)
+        left_padding = getattr(kv, "left_padding", None)
+        out = self._long_attention(q, k, v, rel, sink, left_padding)
+        if out is None:
+            out = kernels.banded_sink_attention(
+                q,
+                k,
+                v,
+                rel,
+                sink,
+                scale=self.scale,
+                window=self.window,
+                left_padding=left_padding,
+            )
+        out = kv.value_codec._rotate_inverse(out.astype(mx.float32)).astype(dtype)
+        if q.shape[2] > _COMPILED_MAX_TOKENS:
+            # A prefill chunk builds every visit before it runs; evaluating
+            # here frees this visit's dequantized keys and values first.
+            mx.eval(out)
+        return out
 
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
@@ -1375,9 +1427,10 @@ class Inkling2TextModel(nn.Module):
 
 
 class Model(nn.Module):
-    # ``attend`` reads the keys and values a cache returns as dense arrays; a
-    # packed (TurboQuant or affine) cache hands back codes it cannot use.
+    # The attention kernels read dense keys and values, so packed caches stay
+    # off except for the schemes ``attend`` dequantizes as it reads them.
     dense_kv_attention = True
+    quantized_kv_schemes = QUANTIZED_KV_SCHEMES
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS

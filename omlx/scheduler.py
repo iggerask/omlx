@@ -4142,6 +4142,19 @@ class Scheduler:
         self._attention_sink_model = detected
         return detected
 
+    def _packed_kv_on_dense_model(self) -> bool:
+        """A dense-attention model keeps a packed scheme it dequantizes on read.
+
+        Its stage adapters (the prefill helper's) still exchange dense K/V.
+        """
+        model = getattr(self, "model", None)
+        return (
+            getattr(self, "_turboquant_kv_bits", None) is not None
+            and getattr(model, "dense_kv_attention", False) is True
+            and getattr(self, "_turboquant_kv_scheme", "turboquant")
+            in (getattr(model, "quantized_kv_schemes", None) or ())
+        )
+
     def _turboquant_eligible(self, prompt_cache: list[Any]) -> bool:
         """True if this cache layout can safely mix TQ and pass-through caches.
 
@@ -4157,8 +4170,13 @@ class Scheduler:
 
         if self._model_uses_mla():
             return False
-        if getattr(getattr(self, "model", None), "dense_kv_attention", False) is True:
-            # The model's own attention kernels read dense keys and values.
+        model = getattr(self, "model", None)
+        if getattr(model, "dense_kv_attention", False) is True and (
+            getattr(self, "_turboquant_kv_scheme", "turboquant")
+            not in (getattr(model, "quantized_kv_schemes", None) or ())
+        ):
+            # The model's own attention kernels read dense keys and values,
+            # apart from any packed schemes it names as dequantized on read.
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
@@ -7097,6 +7115,7 @@ class Scheduler:
         if (
             session is None
             or (drafter is not None and not session.adapter.captures_layers)
+            or self._packed_kv_on_dense_model()
             or not session.accepts(len(tokens) - 1)
         ):
             return False

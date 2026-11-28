@@ -1763,9 +1763,18 @@ def test_inkling2_thinking_switch_reaches_the_template_effort(kwargs, effort):
     assert kwargs.get("reasoning_effort") == effort
 
 
+@pytest.mark.parametrize(
+    "scheme, bits, eligible",
+    [("affine8", 8.0, True), ("affine4", 4.0, False), ("turboquant", 4.0, False)],
+)
 @pytest.mark.parametrize("engine", ["text", "vlm"])
-def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engine):
-    """Its attention reads dense keys: a packed cache fails on the first forward."""
+def test_inkling2_packs_kv_only_in_the_schemes_attend_dequantizes(
+    mock_tokenizer, engine, scheme, bits, eligible
+):
+    """Its kernels read dense keys; ``attend`` dequantizes affine8 as it reads.
+
+    Any other packed cache would fail on the first forward, so it stays dense.
+    """
     from types import SimpleNamespace
 
     from omlx.models.vlm import VLMModelAdapter
@@ -1775,9 +1784,12 @@ def test_inkling2_keeps_dense_kv_when_kv_quantization_is_on(mock_tokenizer, engi
     if engine == "vlm":
         model = VLMModelAdapter(SimpleNamespace(language_model=model))
     scheduler = Scheduler(model=model, tokenizer=mock_tokenizer)
-    scheduler._turboquant_kv_bits = 8.0
-    scheduler._turboquant_kv_scheme = "affine8"
-    assert not scheduler._turboquant_eligible(model.make_cache())
+    scheduler._turboquant_kv_bits = bits
+    scheduler._turboquant_kv_scheme = scheme
+    assert scheduler._turboquant_eligible(model.make_cache()) is eligible
+    # The prefill helper's adapter exchanges dense K/V, so packed requests
+    # prefill on this Mac.
+    assert scheduler._packed_kv_on_dense_model() is eligible
 
 
 def test_inkling2_varloop_single_pass_and_dspark_visit_guard(tmp_path):
