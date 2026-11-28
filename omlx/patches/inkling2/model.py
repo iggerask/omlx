@@ -912,28 +912,45 @@ class Inkling2Attention(nn.Module):
         )
 
     def _attend_packed(self, q, k, v, rel, sink, kv):
-        """Attention over a rotated affine cache, dequantized when read.
+        """Attention over a rotated affine cache.
 
         The cache stores keys and values rotated by an orthonormal transform.
         Rotating the queries the same way leaves every score unchanged (the
-        relative bias and the sink logit never touch the keys), so the dense
-        kernels run on the rotated keys and values, and only the output is
-        rotated back.
+        relative bias and the sink logit never touch the keys), so attention
+        runs on the rotated keys and values and only the output is rotated
+        back. Decode and verify blocks read the int8 codes in place; longer
+        prefill chunks dequantize them for the dense kernels.
         """
         dtype = v.dtype
         if getattr(kv, "_row_ends", None) is not None:
             # Rows trimmed by different counts end at different columns; the
             # kernels mask only left padding, so shift short rows to one end.
             kv._align_row_ends()
-        ks, _ = kv.update_and_fetch(k, v)
-        n = kv._unwrap(ks).norms.shape[2]
+        ks, vs = kv.update_and_fetch(k, v)
+        ks, vs = kv._unwrap(ks), kv._unwrap(vs)
+        left_padding = getattr(kv, "left_padding", None)
+        if q.shape[2] <= _COMPILED_MAX_TOKENS and fused.packed_attention_supported(
+            q, ks
+        ):
+            # One kernel for every decode and verify length, so a verify row
+            # keeps the bits the same row gets when decoded alone.
+            out = fused.long_decode_attention_packed(
+                kv.key_codec.prepare_queries(q),
+                ks,
+                vs,
+                rel,
+                sink,
+                scale=self.scale,
+                left_padding=left_padding,
+            )
+            return kv.value_codec._rotate_inverse(out).astype(dtype)
+        n = ks.norms.shape[2]
         # Dequantize the whole allocated buffer, then slice: its shape only
         # changes when the cache grows, so MLX reuses one buffer per size
         # instead of caching a new one for every decode step.
         k = kv.key_codec.dequantize_rotated(kv._unwrap(kv.keys), dtype)[:, :, :n]
         v = kv.value_codec.dequantize_rotated(kv._unwrap(kv.values), dtype)[:, :, :n]
         q = kv.key_codec.prepare_queries(q).astype(q.dtype)
-        left_padding = getattr(kv, "left_padding", None)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
         if out is None:
             out = kernels.banded_sink_attention(

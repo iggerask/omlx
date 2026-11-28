@@ -181,3 +181,129 @@ def test_scheduler_converts_only_the_full_attention_visits(scheduler):
     )
     assert [c for c in cache if not isinstance(c, Affine8KVCache)] == others
     assert scheduler._turboquant_eligible(cache)
+
+
+# --- int8 long-attention kernel -------------------------------------------
+
+_WIDE = dict(_TINY_PLAIN, head_dim=128)  # full-attention heads the kernel covers
+
+
+def _states(hkv, s, seed=0):
+    mx.random.seed(seed)
+    cache = Affine8KVCache(bits=8)
+    keys = (mx.random.normal((1, hkv, s, 128)) * 2).astype(mx.bfloat16)
+    values = mx.random.normal((1, hkv, s, 128)).astype(mx.bfloat16)
+    ks, vs = cache.update_and_fetch(keys, values)
+    return cache, cache._unwrap(ks), cache._unwrap(vs)
+
+
+@pytest.mark.parametrize("s", [5, 300, 1027])
+@pytest.mark.parametrize("length", [1, 4, 7, 16])
+@pytest.mark.parametrize("padded", [False, True])
+def test_packed_kernel_matches_float_attention_over_the_dequantized_rows(
+    s, length, padded
+):
+    from omlx.patches.inkling2 import fused
+
+    hq, hkv, r = 24, 8, 64
+    if length > s:
+        pytest.skip("more queries than keys")
+    cache, ks, vs = _states(hkv, s)
+    q = mx.random.normal((1, hq, length, 128)) * 2
+    rel = mx.random.normal((1, length, hq, r)).astype(mx.bfloat16)
+    sink = mx.random.normal((1, length, hq)).astype(mx.bfloat16)
+    lp = mx.array([3], dtype=mx.int32) if padded else None
+    qr = cache.key_codec.prepare_queries(q)
+    assert fused.packed_attention_supported(qr, ks)
+    got = fused.long_decode_attention_packed(
+        qr, ks, vs, rel, sink, scale=128**-0.5, left_padding=lp
+    )
+    want = kernels._masked_attention(
+        qr,
+        cache.key_codec.dequantize_rotated(ks, mx.float32),
+        cache.value_codec.dequantize_rotated(vs, mx.float32),
+        rel.astype(mx.float32),
+        sink.astype(mx.float32),
+        128**-0.5,
+        0,
+        lp,
+    )
+    assert got.dtype == mx.float32
+    assert mx.abs(got - want).max().item() < 1e-4
+
+
+def test_packed_kernel_rows_keep_their_bits_in_any_block():
+    """A verify row equals the same row decoded alone (MTP stays exact)."""
+    from omlx.patches.inkling2 import fused
+
+    hq, hkv, r, length, s = 24, 8, 64, 9, 700
+    cache, ks, vs = _states(hkv, s, seed=3)
+    qr = cache.key_codec.prepare_queries(mx.random.normal((1, hq, length, 128)))
+    rel = mx.random.normal((1, length, hq, r)).astype(mx.bfloat16)
+    sink = mx.random.normal((1, length, hq)).astype(mx.bfloat16)
+    block = fused.long_decode_attention_packed(qr, ks, vs, rel, sink, scale=0.1)
+    for t in range(length):
+        end = s - length + t + 1
+        cut = [
+            type(st)(st.norms[:, :, :end], st.indices[:, :, :end]) for st in (ks, vs)
+        ]
+        alone = fused.long_decode_attention_packed(
+            qr[:, :, t : t + 1], *cut, rel[:, t : t + 1], sink[:, t : t + 1], scale=0.1
+        )
+        assert mx.array_equal(alone[:, :, 0], block[:, :, t]).item()
+
+
+def _count_packed_kernel(monkeypatch):
+    from omlx.patches.inkling2 import fused
+
+    calls = []
+    real = fused.long_decode_attention_packed
+
+    def counted(*a, **kw):
+        calls.append(a[0].shape[2])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(fused, "long_decode_attention_packed", counted)
+    return calls
+
+
+def test_wide_heads_decode_through_the_packed_kernel(monkeypatch):
+    """The int8 kernel gives what dequantizing the same codes gives."""
+    from omlx.patches.inkling2 import fused
+
+    calls = _count_packed_kernel(monkeypatch)
+    model = _inkling2_tiny(**_WIDE)
+    ids = mx.random.randint(0, 300, (1, 32))
+    kernel, dequant = model.make_cache(), model.make_cache()
+    model(ids[:, :24], cache=kernel)
+    model(ids[:, :24], cache=dequant)
+    _pack(kernel)
+    _pack(dequant)
+    supported = fused.packed_attention_supported
+    for t in range(24, 32):
+        got = model(ids[:, t : t + 1], cache=kernel)[..., :300]
+        monkeypatch.setattr(fused, "packed_attention_supported", lambda *a: False)
+        want = model(ids[:, t : t + 1], cache=dequant)[..., :300]
+        monkeypatch.setattr(fused, "packed_attention_supported", supported)
+        assert mx.abs(got - want).max().item() < 1e-5
+    assert calls and set(calls) == {1}
+
+
+def test_wide_heads_verify_rollback_matches_sequential_decode(monkeypatch):
+    calls = _count_packed_kernel(monkeypatch)
+    model = _inkling2_tiny(**_WIDE)
+    ids = mx.random.randint(0, 300, (1, 40))
+    reference = model.make_cache()
+    model(ids[:, :20], cache=reference)
+    _pack(reference)
+    for t in range(20, 24):
+        model(ids[:, t : t + 1], cache=reference)
+    expected = model(ids[:, 24:25], cache=reference)
+    cache = model.make_cache()
+    model(ids[:, :20], cache=cache)
+    _pack(cache)
+    model(ids[:, 20:28], cache=cache, return_hidden=True, capture_layer_ids=[5])
+    assert model.mtp_partial_rollback(cache, 3, 7)
+    got = model(ids[:, 24:25], cache=cache)
+    assert 8 in calls
+    assert mx.abs(got[..., :300] - expected[..., :300]).max().item() < 1e-4
