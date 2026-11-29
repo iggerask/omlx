@@ -922,18 +922,19 @@ class Inkling2Attention(nn.Module):
         prefill chunks dequantize them for the dense kernels.
         """
         dtype = v.dtype
-        if getattr(kv, "_row_ends", None) is not None:
-            # Rows trimmed by different counts end at different columns; the
-            # kernels mask only left padding, so shift short rows to one end.
-            kv._align_row_ends()
-        ks, vs = kv.update_and_fetch(k, v)
-        ks, vs = kv._unwrap(ks), kv._unwrap(vs)
-        left_padding = getattr(kv, "left_padding", None)
-        if q.shape[2] <= _COMPILED_MAX_TOKENS and fused.packed_attention_supported(
-            q, ks
+        state = kv.keys
+        if (
+            q.shape[2] <= _COMPILED_MAX_TOKENS
+            and state is not None
+            and fused.packed_attention_supported(q, kv._unwrap(state))
         ):
-            # One kernel for every decode and verify length, so a verify row
-            # keeps the bits the same row gets when decoded alone.
+            # Decode and verify: one kernel for every block length, so a
+            # verify row keeps the bits the same row gets when decoded alone.
+            # Rows trimmed by different counts are appended at their own
+            # ends and the kernel reads each row's end, so nothing realigns.
+            ks, vs = kv.update_and_fetch(k, v)
+            ks, vs = kv._unwrap(ks), kv._unwrap(vs)
+            ends = kv._ends() if getattr(kv, "_row_ends", None) is not None else None
             out = fused.long_decode_attention_packed(
                 kv.key_codec.prepare_queries(q),
                 ks,
@@ -941,9 +942,17 @@ class Inkling2Attention(nn.Module):
                 rel,
                 sink,
                 scale=self.scale,
-                left_padding=left_padding,
+                left_padding=getattr(kv, "left_padding", None),
+                ends=ends,
             )
             return kv.value_codec._rotate_inverse(out).astype(dtype)
+        if getattr(kv, "_row_ends", None) is not None:
+            # The dense kernels mask only left padding, so shift short rows
+            # to one end first.
+            kv._align_row_ends()
+        ks, vs = kv.update_and_fetch(k, v)
+        ks, vs = kv._unwrap(ks), kv._unwrap(vs)
+        left_padding = getattr(kv, "left_padding", None)
         n = ks.norms.shape[2]
         # Dequantize the whole allocated buffer, then slice: its shape only
         # changes when the cache grows, so MLX reuses one buffer per size

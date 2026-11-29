@@ -157,11 +157,64 @@ def _packed_source(source: str) -> str:
             "                * vsb[(size_t)(tile + kk) * vs_strides[2]];",
         ),
     ]
+    swaps += [
+        # Batched: threadgroup z is (row, kv head); each row has its own
+        # left padding and end column in dims = [nsplit, lp0, end0, lp1, ...].
+        (
+            "const int lp = dims[1];",
+            "const uint bz = threadgroup_position_in_grid.z;\n"
+            "    const int b = int(bz) / HKV;\n"
+            "    const int lp = dims[1 + 2 * b];",
+        ),
+        (
+            "const uint hk = threadgroup_position_in_grid.z;",
+            "const uint hk = bz % HKV;",
+        ),
+        ("const int S = k_shape[2];", "const int S = dims[2 + 2 * b];"),
+        (
+            "const device QT* qp = q + (hk * GROUP + g) * q_strides[1]",
+            "const device QT* qp = q + b * q_strides[0] + (hk * GROUP + g) * q_strides[1]",
+        ),
+        (
+            "const device uint* kb = k + hk * k_strides[1];\n"
+            "    const device uint* vb = v + hk * v_strides[1];\n"
+            "    const device float* ksb = ks + hk * ks_strides[1];\n"
+            "    const device float* vsb = vs + hk * vs_strides[1];",
+            "const device uint* kb = k + b * k_strides[0] + hk * k_strides[1];\n"
+            "    const device uint* vb = v + b * v_strides[0] + hk * v_strides[1];\n"
+            "    const device float* ksb = ks + b * ks_strides[0] + hk * ks_strides[1];\n"
+            "    const device float* vsb = vs + b * vs_strides[0] + hk * vs_strides[1];",
+        ),
+        (
+            "rel[(t * HQ + hk * GROUP + g) * R + d]",
+            "rel[((b * L + t) * HQ + hk * GROUP + g) * R + d]",
+        ),
+        (
+            "part + (((size_t)(hk * GROUP + g) * L + t) * nsplit + split) * (D + 2)",
+            "part + ((((size_t)b * HQ + hk * GROUP + g) * L + t) * nsplit + split) * (D + 2)",
+        ),
+    ]
     for old, new in swaps:
         if source.count(old) != 1:
             raise RuntimeError(f"long attention source changed near: {old[:40]}")
         source = source.replace(old, new)
     return source
+
+
+def _packed_merge_source(source: str) -> str:
+    """``_MERGE_SOURCE`` over a batch: part is [B, Hq, L, nsplit, D + 2]."""
+    old = "    const int t = row % L;\n    const int h = row / L;\n"
+    new = (
+        "    const int t = row % L;\n"
+        "    const int h = (row / L) % HQ;\n"
+        "    const int b = row / (L * HQ);\n"
+    )
+    old2 = "sink[t * sink_strides[1] + h * sink_strides[2]]"
+    new2 = "sink[b * sink_strides[0] + t * sink_strides[1] + h * sink_strides[2]]"
+    for o in (old, old2):
+        if source.count(o) != 1:
+            raise RuntimeError(f"merge source changed near: {o[:40]}")
+    return source.replace(old, new).replace(old2, new2)
 
 
 _MERGE_SOURCE = """
@@ -250,11 +303,10 @@ def long_attention_supported(q: mx.array, k: mx.array, v: mx.array) -> bool:
 
 
 def packed_attention_supported(q: mx.array, keys) -> bool:
-    """``long_decode_attention_packed`` covers one sequence of 128-wide heads
+    """``long_decode_attention_packed`` covers batches of 128-wide heads
     whose rows are 32 words of int8 codes with float32 scales."""
     return (
         mx.default_device() == mx.gpu
-        and q.shape[0] == 1
         and q.shape[-1] == HEAD_DIM
         and keys.indices.dtype == mx.uint32
         and keys.indices.shape[-1] == HEAD_DIM // 4
@@ -263,16 +315,101 @@ def packed_attention_supported(q: mx.array, keys) -> bool:
 
 
 def long_decode_attention_packed(
-    q, keys, values, rel, sink, *, scale, left_padding=None
+    q, keys, values, rel, sink, *, scale, left_padding=None, ends=None
 ):
     """``long_decode_attention`` over a rotated affine8 cache, read in place.
 
-    q: [1, Hq, L, D] float32, rotated like the keys; ``keys`` / ``values``:
-    states with ``indices`` [1, Hkv, S, D / 4] uint32 and ``norms`` [1, Hkv, S]
-    float32 (the per-row scale). Returns the rotated output [1, Hq, L, D]
-    float32; rotate it back with the value codec.
+    q: [B, Hq, L, D] float32, rotated like the keys; ``keys`` / ``values``:
+    states with ``indices`` [B, Hkv, S, D / 4] uint32 and ``norms`` [B, Hkv, S]
+    float32 (the per-row scale). ``left_padding``: [B] array or None;
+    ``ends``: each row's end column (rows trimmed by different counts end
+    before S), None when every row ends at S. Query t of row b sits at key
+    ends[b] - L + t. Returns the rotated output [B, Hq, L, D] float32; rotate
+    it back with the value codec.
     """
-    return _blocks(q, (keys, values), rel, sink, scale, left_padding, packed=True)
+    b, hq, length, d = q.shape
+    hkv, s = keys.indices.shape[1], keys.indices.shape[2]
+    ends = [s] * b if ends is None else [int(e) for e in ends]
+    lp = (
+        left_padding.astype(mx.int32)
+        if left_padding is not None
+        else mx.zeros((b,), dtype=mx.int32)
+    )
+    step = _rows_per_pass(hq // hkv)
+    outs = []
+    for t0 in range(0, length, step):
+        t1 = min(length, t0 + step)
+        # The keys a block of rows sees end where its last row sits.
+        block_ends = [e - length + t1 for e in ends]
+        outs.append(
+            _packed_block(
+                q[:, :, t0:t1],
+                keys,
+                values,
+                rel[:, t0:t1],
+                sink[:, t0:t1],
+                scale,
+                lp,
+                block_ends,
+            )
+        )
+    return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+
+
+def _packed_block(q, keys, values, rel, sink, scale, lp, ends):
+    b, hq, length, d = q.shape
+    hkv = keys.indices.shape[1]
+    r = rel.shape[-1]
+    nsplit = -(-max(ends) // KEYS_PER_SPLIT)
+    halves = 1 if length <= _ROWS else 2
+    rows = mx.stack([lp, mx.array(ends, dtype=mx.int32)], axis=1).reshape(-1)
+    dims = mx.concatenate([mx.array([nsplit], dtype=mx.int32), rows])
+    part = _kernel(
+        "long_attention_affine8",
+        _packed_source(_ATTN_SOURCE),
+        ["q", "k", "v", "ks", "vs", "rel", "dims", "scale"],
+        ["part"],
+    )(
+        inputs=[
+            q,
+            keys.indices,
+            values.indices,
+            keys.norms,
+            values.norms,
+            mx.contiguous(rel),
+            dims,
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[
+            ("QT", q.dtype),
+            ("D", d),
+            ("GROUP", hq // hkv),
+            ("R", r),
+            ("NSG", _NSG),
+            ("SPLIT", KEYS_PER_SPLIT),
+            ("L", length),
+            ("HALVES", halves),
+            ("HQ", hq),
+            ("HKV", hkv),
+        ],
+        grid=(32 * _NSG, -(-nsplit // (_NSG // halves)), b * hkv),
+        threadgroup=(32 * _NSG, 1, 1),
+        output_shapes=[(b, hq, length, nsplit, d + 2)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return _kernel(
+        "long_attention_affine8_merge",
+        _packed_merge_source(_MERGE_SOURCE),
+        ["part", "sink"],
+        ["out"],
+    )(
+        inputs=[part, sink],
+        template=[("T", q.dtype), ("D", d), ("NSG", _MERGE_NSG), ("HQ", hq)],
+        grid=(32 * _MERGE_NSG * b * hq * length, 1, 1),
+        threadgroup=(32 * _MERGE_NSG, 1, 1),
+        output_shapes=[(b, hq, length, d)],
+        output_dtypes=[q.dtype],
+    )[0]
 
 
 def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
@@ -282,41 +419,32 @@ def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
     (cache views); rel: [1, L, Hq, R]; sink: [1, L, Hq]; ``left_padding``: [1]
     array or None. Query t sits at key S - L + t. Returns [1, Hq, L, D].
     """
-    return _blocks(q, (k, v), rel, sink, scale, left_padding, packed=False)
+    return _blocks(q, k, v, rel, sink, scale, left_padding)
 
 
-def _blocks(q, kv, rel, sink, scale, left_padding, *, packed):
-    k = kv[0].indices if packed else kv[0]
+def _blocks(q, k, v, rel, sink, scale, left_padding):
     length, s = q.shape[2], k.shape[2]
     step = _rows_per_pass(q.shape[1] // k.shape[1])
     outs = []
     for t0 in range(0, length, step):
         t1 = min(length, t0 + step)
         end = s - length + t1
-        if packed:
-            # The keys a block sees: codes and scales cut to the same rows.
-            ends = tuple(
-                type(st)(st.norms[:, :, :end], st.indices[:, :, :end]) for st in kv
-            )
-        else:
-            ends = (kv[0][:, :, :end], kv[1][:, :, :end])
         outs.append(
             _attention_block(
                 q[:, :, t0:t1],
-                ends,
+                k[:, :, :end],
+                v[:, :, :end],
                 rel[:, t0:t1],
                 sink[:, t0:t1],
                 scale,
                 left_padding,
-                packed,
             )
         )
     return mx.concatenate(outs, axis=2)
 
 
-def _attention_block(q, kv, rel, sink, scale, left_padding, packed=False):
+def _attention_block(q, k, v, rel, sink, scale, left_padding):
     _, hq, length, d = q.shape
-    k = kv[0].indices if packed else kv[0]
     hkv, s = k.shape[1], k.shape[2]
     r = rel.shape[-1]
     nsplit = -(-s // KEYS_PER_SPLIT)
@@ -328,38 +456,16 @@ def _attention_block(q, kv, rel, sink, scale, left_padding, packed=False):
     )
     dims = mx.concatenate([mx.array([nsplit], dtype=mx.int32), lp])
     scale_arr = mx.array([scale], dtype=mx.float32)
-    if packed:
-        keys, values = kv
-        kernel = _kernel(
-            "long_attention_affine8",
-            _packed_source(_ATTN_SOURCE),
-            ["q", "k", "v", "ks", "vs", "rel", "dims", "scale"],
-            ["part"],
-        )
-        inputs = [
-            q,
-            keys.indices,
-            values.indices,
-            keys.norms,
-            values.norms,
-            mx.contiguous(rel),
-            dims,
-            scale_arr,
-        ]
-        types = [("QT", q.dtype)]
-    else:
-        kernel = _kernel(
-            "long_attention",
-            _ATTN_SOURCE,
-            ["q", "k", "v", "rel", "dims", "scale"],
-            ["part"],
-        )
-        inputs = [q, kv[0], kv[1], mx.contiguous(rel), dims, scale_arr]
-        types = [("T", q.dtype)]
+    kernel = _kernel(
+        "long_attention",
+        _ATTN_SOURCE,
+        ["q", "k", "v", "rel", "dims", "scale"],
+        ["part"],
+    )
     part = kernel(
-        inputs=inputs,
+        inputs=[q, k, v, mx.contiguous(rel), dims, scale_arr],
         template=[
-            *types,
+            ("T", q.dtype),
             ("D", d),
             ("GROUP", hq // hkv),
             ("R", r),

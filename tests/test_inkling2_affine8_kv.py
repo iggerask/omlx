@@ -253,6 +253,66 @@ def test_packed_kernel_rows_keep_their_bits_in_any_block():
         assert mx.array_equal(alone[:, :, 0], block[:, :, t]).item()
 
 
+def _batch_states(hkv, s, seed=0):
+    mx.random.seed(seed)
+    cache = Affine8KVCache(bits=8)
+    keys = (mx.random.normal((2, hkv, s, 128)) * 2).astype(mx.bfloat16)
+    values = mx.random.normal((2, hkv, s, 128)).astype(mx.bfloat16)
+    ks, vs = cache.update_and_fetch(keys, values)
+    return cache, cache._unwrap(ks), cache._unwrap(vs)
+
+
+def _row(st, b, end):
+    return type(st)(st.norms[b : b + 1, :, :end], st.indices[b : b + 1, :, :end])
+
+
+@pytest.mark.parametrize("length", [1, 4, 7, 16])
+def test_packed_kernel_reads_each_batch_row_to_its_own_padding_and_end(length):
+    """Rows of a batch: own left padding, own end (a ragged MTP rollback)."""
+    from omlx.patches.inkling2 import fused
+
+    hq, hkv, r, s = 24, 8, 64, 1100
+    cache, ks, vs = _batch_states(hkv, s, seed=5)
+    lp, ends = [0, 37], [s - 9, s]
+    q = mx.random.normal((2, hq, length, 128)) * 2
+    rel = mx.random.normal((2, length, hq, r)).astype(mx.bfloat16)
+    sink = mx.random.normal((2, length, hq)).astype(mx.bfloat16)
+    qr = cache.key_codec.prepare_queries(q)
+    got = fused.long_decode_attention_packed(
+        qr,
+        ks,
+        vs,
+        rel,
+        sink,
+        scale=128**-0.5,
+        left_padding=mx.array(lp, dtype=mx.int32),
+        ends=ends,
+    )
+    for b in range(2):
+        want = kernels._masked_attention(
+            qr[b : b + 1],
+            cache.key_codec.dequantize_rotated(_row(ks, b, ends[b]), mx.float32),
+            cache.value_codec.dequantize_rotated(_row(vs, b, ends[b]), mx.float32),
+            rel[b : b + 1].astype(mx.float32),
+            sink[b : b + 1].astype(mx.float32),
+            128**-0.5,
+            0,
+            mx.array([lp[b]], dtype=mx.int32),
+        )
+        assert mx.abs(got[b : b + 1] - want).max().item() < 1e-4
+        # Same columns, same padding: a row has the bits it has run alone.
+        alone = fused.long_decode_attention_packed(
+            qr[b : b + 1],
+            _row(ks, b, ends[b]),
+            _row(vs, b, ends[b]),
+            rel[b : b + 1],
+            sink[b : b + 1],
+            scale=128**-0.5,
+            left_padding=mx.array([lp[b]], dtype=mx.int32),
+        )
+        assert mx.array_equal(alone, got[b : b + 1]).item()
+
+
 def _count_packed_kernel(monkeypatch):
     from omlx.patches.inkling2 import fused
 
@@ -260,7 +320,7 @@ def _count_packed_kernel(monkeypatch):
     real = fused.long_decode_attention_packed
 
     def counted(*a, **kw):
-        calls.append(a[0].shape[2])
+        calls.append(a[0].shape[2] if a[0].shape[0] == 1 else tuple(a[0].shape[::2]))
         return real(*a, **kw)
 
     monkeypatch.setattr(fused, "long_decode_attention_packed", counted)
@@ -307,3 +367,54 @@ def test_wide_heads_verify_rollback_matches_sequential_decode(monkeypatch):
     got = model(ids[:, 24:25], cache=cache)
     assert 8 in calls
     assert mx.abs(got[..., :300] - expected[..., :300]).max().item() < 1e-4
+
+
+def test_wide_heads_batch_verify_reads_ragged_rows_without_realigning(monkeypatch):
+    """Two rows, rolled back by different counts, stay in the int8 kernel."""
+    calls = _count_packed_kernel(monkeypatch)
+    aligned = []
+    real_align = BatchAffine8KVCache._align_row_ends
+    monkeypatch.setattr(
+        BatchAffine8KVCache,
+        "_align_row_ends",
+        lambda self: (aligned.append(1), real_align(self))[1],
+    )
+    model = _inkling2_tiny(
+        sliding_window_size=16, rel_extent=16, **dict(_TINY_LOOPCD, head_dim=128)
+    )
+    ids = mx.random.randint(0, 300, (2, 70))
+    lengths, rounds, block = (41, 9), ([1, 5], [6, 0]), 7
+    ends = list(lengths)
+    for accepted in rounds:
+        ends = [end + a + 1 for end, a in zip(ends, accepted)]
+    alone, expected = [], []
+    for row, (n, end) in enumerate(zip(lengths, ends)):
+        cache = model.make_cache()
+        model(ids[row : row + 1, :n], cache=cache)
+        alone.append(_pack(cache))
+        reference = model.make_cache()
+        model(ids[row : row + 1, :n], cache=reference)
+        _pack(reference)
+        for t in range(n, end):
+            model(ids[row : row + 1, t : t + 1], cache=reference)
+        expected.append(model(ids[row : row + 1, end : end + 1], cache=reference))
+    joined = []
+    for a, b in zip(*alone):
+        if hasattr(a, "offset"):
+            joined.append(type(a).merge([a, b]))
+        else:
+            a.extend(b)
+            joined.append(a)
+    starts = list(lengths)
+    for accepted in rounds:
+        tokens = mx.stack([ids[row, s : s + block] for row, s in enumerate(starts)])
+        out = model(tokens, cache=joined, return_hidden=True, capture_layer_ids=[5])
+        model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
+        starts = [s + a + 1 for s, a in zip(starts, accepted)]
+    nxt = mx.stack([ids[row, end : end + 1] for row, end in enumerate(ends)])
+    got = model(nxt, cache=joined)
+    for row, want in enumerate(expected):
+        diff = mx.abs(got[row, :, :300] - want[0, :, :300]).max().item()
+        assert diff < 1e-3
+    assert (2, block) in calls and (2, 1) in calls
+    assert not aligned
