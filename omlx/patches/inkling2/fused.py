@@ -317,6 +317,24 @@ def packed_attention_supported(q: mx.array, keys) -> bool:
 def long_decode_attention_packed(
     q, keys, values, rel, sink, *, scale, left_padding=None, ends=None
 ):
+    """``long_decode_attention`` over a rotated affine8 cache, read in place:
+    on the tensor units on NAX GPUs (``long_decode_attention_packed_nax``),
+    else on the SIMD kernel (``long_decode_attention_packed_simd``). One
+    kernel serves every block length, so a verify row keeps the bits the
+    same row gets when decoded alone."""
+    fn = (
+        long_decode_attention_packed_nax
+        if nax_verify_check_passed()
+        else long_decode_attention_packed_simd
+    )
+    return fn(
+        q, keys, values, rel, sink, scale=scale, left_padding=left_padding, ends=ends
+    )
+
+
+def long_decode_attention_packed_simd(
+    q, keys, values, rel, sink, *, scale, left_padding=None, ends=None
+):
     """``long_decode_attention`` over a rotated affine8 cache, read in place.
 
     q: [B, Hq, L, D] float32, rotated like the keys; ``keys`` / ``values``:
@@ -488,3 +506,367 @@ def _attention_block(q, k, v, rel, sink, scale, left_padding):
         output_shapes=[(1, hq, length, d)],
         output_dtypes=[q.dtype],
     )[0]
+
+
+# Decode and verify over affine8 on the tensor units (NAX GPUs). A KV head's
+# GROUP query heads x L rows form the matmul's M rows (16 per simdgroup, NF
+# simdgroups), each threadgroup reads one SPLIT of keys, and the partials go
+# through the same merge as the SIMD kernel (which adds the sink). Q @ K.T is
+# int8 x int8 into int32 (queries quantized per row), so a row's scores are
+# exact wherever it sits in the tile; P @ V is BF16 P x int8 codes. Splits are
+# absolute key ranges and every per-row step is order-fixed, so a row has the
+# same bits in any block, as MTP verify needs.
+NAX_SPLIT = 512
+
+_VERIFY_NAX_SOURCE = """
+    using namespace omlx_nax;
+    constexpr int kU = 16;
+    constexpr int BK = 32;
+    constexpr int TK = BK / kU;
+    constexpr int TD = D / kU;
+    constexpr int M = GROUP * L;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int split = int(threadgroup_position_in_grid.y);
+    const int bz = int(threadgroup_position_in_grid.z);
+    const int b = bz / HKV;
+    const int hk = bz % HKV;
+    const int nsplit = dims[0];
+    const int lp = dims[1 + 2 * b];
+    const int S = dims[2 + 2 * b];
+    const int s0 = split * SPLIT;
+    const int s1 = min(S, s0 + SPLIT);
+    const float qk_scale = scale[0] * LOG2E;
+    threadgroup int8_t KVs[2 * BK * 144];
+
+    const short2 sc = BaseNAXFrag::get_coord();
+    const short sn = sc.x;
+    const short sm = sc.y;
+    const int r0 = int(sg) * kU;
+    bool rok[2];
+    int tq[2];
+    int hq[2];
+    float qrow[2];
+    OMLX_NAX_UNROLL
+    for (short ii = 0; ii < 2; ii++) {
+      const int r = r0 + sm + ii * 8;
+      rok[ii] = r < M;
+      const int g = rok[ii] ? r / L : 0;
+      tq[ii] = rok[ii] ? r % L : 0;
+      hq[ii] = hk * GROUP + g;
+      qrow[ii] = rok[ii] ? qs[(b * HQ + hq[ii]) * L + tq[ii]] : 0.0f;
+    }
+
+    // This simdgroup's 16 query rows, all head dims, as int8 fragments.
+    NAXTile<int8_t, 1, TD> Qreg;
+    const device int8_t* qb = q + (int64_t)(b * HQ + hk * GROUP) * L * D;
+    OMLX_NAX_UNROLL
+    for (short id = 0; id < TD; id++) {
+      thread auto& f = Qreg.frag_at(0, id);
+      OMLX_NAX_UNROLL
+      for (short i = 0; i < 2; i++) {
+        const int r = r0 + sm + i * 8;
+        char4 w = char4(0);
+        if (r < M) {
+          w = char4(*(const device packed_char4*)(qb + r * D + id * kU + sn));
+        }
+        f[i * 4 + 0] = w.x;
+        f[i * 4 + 1] = w.y;
+        f[i * 4 + 2] = w.z;
+        f[i * 4 + 3] = w.w;
+      }
+    }
+
+    const device int8_t* K8 = (const device int8_t*)(k + b * k_strides[0] + hk * k_strides[1]);
+    const device int8_t* V8 = (const device int8_t*)(v + b * v_strides[0] + hk * v_strides[1]);
+    const int64_t k_row = 4 * k_strides[2];
+    const int64_t v_row = 4 * v_strides[2];
+    const device float* KSb = ks + b * ks_strides[0] + hk * ks_strides[1];
+    const device float* VSb = vs + b * vs_strides[0] + hk * vs_strides[1];
+
+    NAXTile<float, 1, TD> Otile;
+    Otile.clear();
+    float mrow[2] = {-INFINITY, -INFINITY};
+    float lrow[2] = {0.0f, 0.0f};
+
+    for (int kb0 = s0; kb0 < s1; kb0 += BK) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int c = int(sg) * 32 + int(lane); c < BK * 8; c += NF * 32) {
+        const int row = c >> 3;
+        const int part = (c & 7) * 16;
+        const int key = kb0 + row;
+        uint4 kw = uint4(0), vw = uint4(0);
+        if (key < s1) {
+          kw = *(const device uint4*)(K8 + key * k_row + part);
+          vw = *(const device uint4*)(V8 + key * v_row + part);
+        }
+        *(threadgroup uint4*)(KVs + row * 144 + part) = kw;
+        *(threadgroup uint4*)(KVs + (BK + row) * 144 + part) = vw;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      NAXTile<int32_t, 1, TK> Sint;
+      Sint.clear();
+      OMLX_NAX_UNROLL
+      for (short id = 0; id < TD; id++) {
+        NAXTile<int8_t, 1, 1> Qt;
+        Qt.frag_at(0, 0) = Qreg.frag_at(0, id);
+        NAXTile<int8_t, 2, 1> Kt;
+        load_codes_tg(Kt, KVs + id * kU, 144);
+        BaseNAXFrag::mma(
+            Sint.frag_at(0, 0), Sint.frag_at(0, 1), Qt.frag_at(0, 0),
+            metal::false_type{}, Kt.frag_at(0, 0), Kt.frag_at(1, 0),
+            metal::true_type{});
+      }
+
+      float sv[2][TK * 4];
+      OMLX_NAX_UNROLL
+      for (short ik = 0; ik < TK; ik++) {
+        OMLX_NAX_UNROLL
+        for (short jj = 0; jj < 4; jj++) {
+          const int j = kb0 + ik * kU + sn + jj;
+          const float kscale = j < s1 ? KSb[j * ks_strides[2]] : 0.0f;
+          OMLX_NAX_UNROLL
+          for (short ii = 0; ii < 2; ii++) {
+            const int d = S - L + tq[ii] - j;
+            const bool vis = rok[ii] && j < s1 && j >= lp && d >= 0;
+            float x = float(Sint.frag_at(0, ik)[ii * 4 + jj]) * qrow[ii] * kscale * qk_scale;
+            if (vis && d < R) {
+              x += float(rel[((b * L + tq[ii]) * HQ + hq[ii]) * R + d]) * LOG2E;
+            }
+            sv[ii][ik * 4 + jj] = vis ? x : -INFINITY;
+          }
+        }
+      }
+
+      NAXTile<bfloat, 1, TK> Pt;
+      OMLX_NAX_UNROLL
+      for (short ii = 0; ii < 2; ii++) {
+        float mb = -INFINITY;
+        OMLX_NAX_UNROLL
+        for (short e = 0; e < TK * 4; e++) mb = max(mb, sv[ii][e]);
+        mb = max(mb, simd_shuffle_xor(mb, ushort(1)));
+        mb = max(mb, simd_shuffle_xor(mb, ushort(8)));
+        const float mn = max(mrow[ii], mb);
+        const float factor = mn == -INFINITY ? 1.0f : fast::exp2(mrow[ii] - mn);
+        float rs = 0.0f;
+        OMLX_NAX_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          OMLX_NAX_UNROLL
+          for (short jj = 0; jj < 4; jj++) {
+            const float x = sv[ii][ik * 4 + jj];
+            const float p = x == -INFINITY ? 0.0f : fast::exp2(x - mn);
+            rs += p;
+            const int j = kb0 + ik * kU + sn + jj;
+            const float vscale = j < s1 ? VSb[j * vs_strides[2]] : 0.0f;
+            Pt.frag_at(0, ik)[ii * 4 + jj] = bfloat(p * vscale);
+          }
+        }
+        rs += simd_shuffle_xor(rs, ushort(1));
+        rs += simd_shuffle_xor(rs, ushort(8));
+        lrow[ii] = lrow[ii] * factor + rs;
+        mrow[ii] = mn;
+        OMLX_NAX_UNROLL
+        for (short id = 0; id < TD; id++) {
+          OMLX_NAX_UNROLL
+          for (short jj = 0; jj < 4; jj++) Otile.frag_at(0, id)[ii * 4 + jj] *= factor;
+        }
+      }
+
+      OMLX_NAX_UNROLL
+      for (short id = 0; id < TD; id += 2) {
+        OMLX_NAX_UNROLL
+        for (short ik = 0; ik < TK; ik++) {
+          NAXTile<int8_t, 1, 2> Vt;
+          load_codes_tg(Vt, KVs + (BK + ik * kU) * 144 + id * kU, 144);
+          BaseNAXFrag::mma(
+              Otile.frag_at(0, id), Otile.frag_at(0, id + 1), Pt.frag_at(0, ik),
+              metal::false_type{}, Vt.frag_at(0, 0), Vt.frag_at(0, 1),
+              metal::false_type{});
+        }
+      }
+    }
+
+    OMLX_NAX_UNROLL
+    for (short ii = 0; ii < 2; ii++) {
+      if (!rok[ii]) continue;
+      device float* pp = part
+          + ((((size_t)(b * HQ + hq[ii]) * L + tq[ii]) * nsplit + split) * (D + 2));
+      OMLX_NAX_UNROLL
+      for (short id = 0; id < TD; id++) {
+        OMLX_NAX_UNROLL
+        for (short jj = 0; jj < 4; jj++) pp[id * kU + sn + jj] = Otile.frag_at(0, id)[ii * 4 + jj];
+      }
+      if (sn == 0) {
+        pp[D] = mrow[ii];
+        pp[D + 1] = lrow[ii];
+      }
+    }
+"""
+
+_VERIFY_NAX_HELPERS = """
+namespace omlx_nax {
+template <short TR, short TC>
+METAL_FUNC void load_codes_tg(
+    thread NAXTile<int8_t, TR, TC>& tile,
+    const threadgroup int8_t* src,
+    const int ld) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  OMLX_NAX_UNROLL
+  for (short fr = 0; fr < TR; fr++) {
+    OMLX_NAX_UNROLL
+    for (short fc = 0; fc < TC; fc++) {
+      thread auto& f = tile.frag_at(fr, fc);
+      OMLX_NAX_UNROLL
+      for (short i = 0; i < BaseNAXFrag::kElemRows; i++) {
+        const char4 w = *(const threadgroup char4*)(
+            src + (fr * 16 + sc.y + i * BaseNAXFrag::kElemRowsJump) * ld
+            + fc * 16 + sc.x);
+        f[i * 4 + 0] = w.x;
+        f[i * 4 + 1] = w.y;
+        f[i * 4 + 2] = w.z;
+        f[i * 4 + 3] = w.w;
+      }
+    }
+  }
+}
+}  // namespace omlx_nax
+"""
+
+
+def _nax_verify_kernel():
+    kern = _kernels.get("verify_affine8_nax")
+    if kern is None:
+        from ...custom_kernels.nax_tiles import NAX_TILE_HEADER
+
+        kern = _kernels["verify_affine8_nax"] = mx.fast.metal_kernel(
+            name="inkling2_verify_affine8_nax",
+            input_names=["q", "qs", "k", "v", "ks", "vs", "rel", "dims", "scale"],
+            output_names=["part"],
+            header=NAX_TILE_HEADER + _VERIFY_NAX_HELPERS,
+            source=_VERIFY_NAX_SOURCE,
+            ensure_row_contiguous=False,
+        )
+    return kern
+
+
+def long_decode_attention_packed_nax(
+    q, keys, values, rel, sink, *, scale, left_padding=None, ends=None
+):
+    """``long_decode_attention_packed`` on the tensor units; same arguments
+    and result (rotated float32 output)."""
+    b, hq, length, d = q.shape
+    hkv, s = keys.indices.shape[1], keys.indices.shape[2]
+    ends = [s] * b if ends is None else [int(e) for e in ends]
+    lp = (
+        left_padding.astype(mx.int32)
+        if left_padding is not None
+        else mx.zeros((b,), dtype=mx.int32)
+    )
+    q32 = q.astype(mx.float32)
+    qs = mx.maximum(mx.abs(q32).max(axis=-1), 1e-30) / 127.0
+    qc = mx.round(q32 / qs[..., None]).astype(mx.int8)
+    group = hq // hkv
+    nf = -(-group * length // 16)
+    nsplit = -(-max(ends) // NAX_SPLIT)
+    rows = mx.stack([lp, mx.array(ends, dtype=mx.int32)], axis=1).reshape(-1)
+    dims = mx.concatenate([mx.array([nsplit], dtype=mx.int32), rows])
+    part = _nax_verify_kernel()(
+        inputs=[
+            qc,
+            mx.contiguous(qs),
+            keys.indices,
+            values.indices,
+            keys.norms,
+            values.norms,
+            mx.contiguous(rel),
+            dims,
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[
+            ("D", d),
+            ("L", length),
+            ("GROUP", group),
+            ("HQ", hq),
+            ("HKV", hkv),
+            ("R", rel.shape[-1]),
+            ("SPLIT", NAX_SPLIT),
+            ("NF", nf),
+        ],
+        grid=(32 * nf, nsplit, b * hkv),
+        threadgroup=(32 * nf, 1, 1),
+        output_shapes=[(b, hq, length, nsplit, d + 2)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return _kernel(
+        "long_attention_affine8_merge",
+        _packed_merge_source(_MERGE_SOURCE),
+        ["part", "sink"],
+        ["out"],
+    )(
+        inputs=[part, sink],
+        template=[("T", mx.float32), ("D", d), ("NSG", _MERGE_NSG), ("HQ", hq)],
+        grid=(32 * _MERGE_NSG * b * hq * length, 1, 1),
+        threadgroup=(32 * _MERGE_NSG, 1, 1),
+        output_shapes=[(b, hq, length, d)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+_nax_verify_ok = None
+
+
+def nax_verify_check_passed() -> bool:
+    """Run the tensor-unit decode kernel once against the SIMD kernel (blocks
+    of 1, 4 and 16 rows, two rows with their own padding and ends); any
+    failure keeps the SIMD kernel."""
+    global _nax_verify_ok
+    if _nax_verify_ok is None:
+        _nax_verify_ok = _check_nax_verify()
+    return _nax_verify_ok
+
+
+def _check_nax_verify() -> bool:
+    import logging
+
+    log = logging.getLogger(__name__)
+    try:
+        from ...custom_kernels.nax import is_nax_available
+
+        if mx.default_device() != mx.gpu or not is_nax_available():
+            return False
+        from ...affine4 import Affine8KVCache
+
+        key = mx.random.key(51251)
+        kk, kv, kq, kr, ksk = mx.random.split(key, 5)
+        cache = Affine8KVCache(bits=8)
+        ks, vs = cache.update_and_fetch(
+            (2 * mx.random.normal((2, 2, 1100, HEAD_DIM), key=kk)).astype(mx.bfloat16),
+            mx.random.normal((2, 2, 1100, HEAD_DIM), key=kv).astype(mx.bfloat16),
+        )
+        ks, vs = cache._unwrap(ks), cache._unwrap(vs)
+        lp, ends = mx.array([0, 37], dtype=mx.int32), [1091, 1100]
+        err = 0.0
+        for length in (1, 4, 16):
+            q = cache.key_codec.prepare_queries(
+                mx.random.normal((2, 6, length, HEAD_DIM), key=kq)
+            )
+            rel = mx.random.normal((2, length, 6, 64), key=kr).astype(mx.bfloat16)
+            sink = mx.random.normal((2, length, 6), key=ksk).astype(mx.bfloat16)
+            args = dict(scale=HEAD_DIM**-0.5, left_padding=lp, ends=ends)
+            got = long_decode_attention_packed_nax(q, ks, vs, rel, sink, **args)
+            # The reference takes the queries as the kernel rounds them.
+            qs = mx.maximum(mx.abs(q).max(axis=-1, keepdims=True), 1e-30) / 127.0
+            q8 = mx.round(q / qs) * qs
+            want = long_decode_attention_packed_simd(q8, ks, vs, rel, sink, **args)
+            err = max(err, mx.abs(got - want).max().item())
+        ok = err < 1e-2
+    except Exception as exc:  # noqa: BLE001 - any failure keeps the SIMD kernel
+        log.warning(
+            "Inkling 2 NAX affine8 decode disabled: self-check failed (%s)", exc
+        )
+        return False
+    if not ok:
+        log.warning("Inkling 2 NAX affine8 decode disabled: self-check error %.3g", err)
+    return ok

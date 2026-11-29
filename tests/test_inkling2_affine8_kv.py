@@ -188,6 +188,32 @@ def test_scheduler_converts_only_the_full_attention_visits(scheduler):
 _WIDE = dict(_TINY_PLAIN, head_dim=128)  # full-attention heads the kernel covers
 
 
+@pytest.fixture(params=["simd", "nax"])
+def decode_kernel(request, monkeypatch):
+    """Run a test on the SIMD decode kernel and on the tensor-unit one."""
+    from omlx.patches.inkling2 import fused
+
+    if request.param == "nax" and not fused.nax_verify_check_passed():
+        pytest.skip("no NAX GPU")
+    monkeypatch.setattr(
+        fused, "nax_verify_check_passed", lambda: request.param == "nax"
+    )
+    return request.param
+
+
+def _decode_reference_queries(qr, kernel):
+    """The queries as the kernel multiplies them: int8 rows on NAX."""
+    if kernel != "nax":
+        return qr
+    qs = mx.maximum(mx.abs(qr).max(axis=-1, keepdims=True), 1e-30) / 127.0
+    return mx.round(qr / qs) * qs
+
+
+# Float reference tolerance: exact float math on SIMD; BF16 probabilities
+# times the codes on the tensor units.
+_DECODE_TOL = {"simd": 1e-4, "nax": 1e-2}
+
+
 def _states(hkv, s, seed=0):
     mx.random.seed(seed)
     cache = Affine8KVCache(bits=8)
@@ -201,7 +227,7 @@ def _states(hkv, s, seed=0):
 @pytest.mark.parametrize("length", [1, 4, 7, 16])
 @pytest.mark.parametrize("padded", [False, True])
 def test_packed_kernel_matches_float_attention_over_the_dequantized_rows(
-    s, length, padded
+    s, length, padded, decode_kernel
 ):
     from omlx.patches.inkling2 import fused
 
@@ -219,7 +245,7 @@ def test_packed_kernel_matches_float_attention_over_the_dequantized_rows(
         qr, ks, vs, rel, sink, scale=128**-0.5, left_padding=lp
     )
     want = kernels._masked_attention(
-        qr,
+        _decode_reference_queries(qr, decode_kernel),
         cache.key_codec.dequantize_rotated(ks, mx.float32),
         cache.value_codec.dequantize_rotated(vs, mx.float32),
         rel.astype(mx.float32),
@@ -229,10 +255,10 @@ def test_packed_kernel_matches_float_attention_over_the_dequantized_rows(
         lp,
     )
     assert got.dtype == mx.float32
-    assert mx.abs(got - want).max().item() < 1e-4
+    assert mx.abs(got - want).max().item() < _DECODE_TOL[decode_kernel]
 
 
-def test_packed_kernel_rows_keep_their_bits_in_any_block():
+def test_packed_kernel_rows_keep_their_bits_in_any_block(decode_kernel):
     """A verify row equals the same row decoded alone (MTP stays exact)."""
     from omlx.patches.inkling2 import fused
 
@@ -267,7 +293,9 @@ def _row(st, b, end):
 
 
 @pytest.mark.parametrize("length", [1, 4, 7, 16])
-def test_packed_kernel_reads_each_batch_row_to_its_own_padding_and_end(length):
+def test_packed_kernel_reads_each_batch_row_to_its_own_padding_and_end(
+    length, decode_kernel
+):
     """Rows of a batch: own left padding, own end (a ragged MTP rollback)."""
     from omlx.patches.inkling2 import fused
 
@@ -290,7 +318,7 @@ def test_packed_kernel_reads_each_batch_row_to_its_own_padding_and_end(length):
     )
     for b in range(2):
         want = kernels._masked_attention(
-            qr[b : b + 1],
+            _decode_reference_queries(qr[b : b + 1], decode_kernel),
             cache.key_codec.dequantize_rotated(_row(ks, b, ends[b]), mx.float32),
             cache.value_codec.dequantize_rotated(_row(vs, b, ends[b]), mx.float32),
             rel[b : b + 1].astype(mx.float32),
@@ -299,7 +327,7 @@ def test_packed_kernel_reads_each_batch_row_to_its_own_padding_and_end(length):
             0,
             mx.array([lp[b]], dtype=mx.int32),
         )
-        assert mx.abs(got[b : b + 1] - want).max().item() < 1e-4
+        assert mx.abs(got[b : b + 1] - want).max().item() < _DECODE_TOL[decode_kernel]
         # Same columns, same padding: a row has the bits it has run alone.
         alone = fused.long_decode_attention_packed(
             qr[b : b + 1],
@@ -327,8 +355,9 @@ def _count_packed_kernel(monkeypatch):
     return calls
 
 
-def test_wide_heads_decode_through_the_packed_kernel(monkeypatch):
-    """The int8 kernel gives what dequantizing the same codes gives."""
+def test_wide_heads_decode_through_the_packed_kernel(monkeypatch, decode_kernel):
+    """The int8 kernel gives what dequantizing the same codes gives (within
+    the int8 query rounding on the tensor units)."""
     from omlx.patches.inkling2 import fused
 
     calls = _count_packed_kernel(monkeypatch)
@@ -345,7 +374,9 @@ def test_wide_heads_decode_through_the_packed_kernel(monkeypatch):
         monkeypatch.setattr(fused, "packed_attention_supported", lambda *a: False)
         want = model(ids[:, t : t + 1], cache=dequant)[..., :300]
         monkeypatch.setattr(fused, "packed_attention_supported", supported)
-        assert mx.abs(got - want).max().item() < 1e-5
+        assert (
+            mx.abs(got - want).max().item() < {"simd": 1e-5, "nax": 5e-3}[decode_kernel]
+        )
     assert calls and set(calls) == {1}
 
 
