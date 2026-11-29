@@ -30,6 +30,7 @@ import numpy as np
 from mlx_lm.models.base import BaseModelArgs
 from mlx_lm.models.cache import ArraysCache, KVCache
 
+from ...utils import nax_attention
 from .. import row_exact_gemv
 from ..moe_verify_gather import pair_order
 from ..qwen35_verify_qmm import is_row_exact_armed
@@ -918,8 +919,9 @@ class Inkling2Attention(nn.Module):
         Rotating the queries the same way leaves every score unchanged (the
         relative bias and the sink logit never touch the keys), so attention
         runs on the rotated keys and values and only the output is rotated
-        back. Decode and verify blocks read the int8 codes in place; longer
-        prefill chunks dequantize them for the dense kernels.
+        back. Decode, verify and (on NAX GPUs) prefill read the int8 codes in
+        place; the dequantizing path below serves the shapes and GPUs those
+        kernels do not cover.
         """
         dtype = v.dtype
         state = kv.keys
@@ -953,6 +955,23 @@ class Inkling2Attention(nn.Module):
         ks, vs = kv.update_and_fetch(k, v)
         ks, vs = kv._unwrap(ks), kv._unwrap(vs)
         left_padding = getattr(kv, "left_padding", None)
+        if not self.window:
+            # Prefill: the NAX kernel multiplies int8 query rows by the int8
+            # key codes on the tensor units and folds the row scales into the
+            # softmax, so no dequantized history is built.
+            out = nax_attention.nax_banded_sink_attention_affine8(
+                kv.key_codec.prepare_queries(q),
+                ks,
+                vs,
+                rel,
+                sink,
+                scale=self.scale,
+                left_padding=left_padding,
+            )
+            if out is not None:
+                return kv.value_codec._rotate_inverse(out.astype(mx.float32)).astype(
+                    dtype
+                )
         n = ks.norms.shape[2]
         # Dequantize the whole allocated buffer, then slice: its shape only
         # changes when the cache grows, so MLX reuses one buffer per size
@@ -1512,7 +1531,9 @@ class Model(nn.Module):
         thinking = None
         if self.model._caches_thinking_flags:
             before = cache[-1][0] if cache is not None else None
-            thinking = loopcd.thinking_flags(inputs, False if before is None else before)
+            thinking = loopcd.thinking_flags(
+                inputs, False if before is None else before
+            )
             if cache is not None:
                 cache[-1][0] = thinking[:, -1:]
                 cache[-1]._omlx_verify_xp = thinking

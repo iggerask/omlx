@@ -92,7 +92,9 @@ _DSPLIT = 1
 
 _METAL_TYPES = {mx.bfloat16: "bfloat16_t", mx.float16: "half"}
 
-_HEADER = NAX_TILE_HEADER + r"""
+_HEADER = (
+    NAX_TILE_HEADER
+    + r"""
 namespace omlx_nax {
 
 // Scalar parameters of one attention call (MLX's AttnParams without the
@@ -760,6 +762,7 @@ METAL_FUNC void attention_nax_bdv(
 
 } // namespace omlx_nax
 """
+)
 
 # One generated kernel per variant; the MLX kernel's function constants are
 # baked in as template arguments of the call.
@@ -777,6 +780,243 @@ _SOURCE = r"""
       thread_index_in_simdgroup,
       threadgroup_position_in_grid);
 """
+
+
+def _swap(source: str, old: str, new: str) -> str:
+    if source.count(old) != 1:
+        raise RuntimeError(f"NAX attention source changed near: {old[:50]!r}")
+    return source.replace(old, new)
+
+
+def _packed_header() -> str:
+    """``_HEADER`` over rotated affine8 keys and values read in place.
+
+    K and V rows are int8 codes (four per uint32 word, dimension order) with
+    one float32 scale per row. The tiles hold the codes and the tensor units
+    multiply them as int8, and the scales are folded into the softmax: a key row's scale multiplies
+    its score column before the bias band, a value row's scale multiplies
+    its probability column after the row sum, before P @ V. So no
+    dequantized copy of the cache is built.
+    """
+    h = _HEADER
+    h = _swap(
+        h,
+        "    const device T* K,\n    const device T* V,\n",
+        "    const device int8_t* K,\n    const device int8_t* V,\n",
+    )
+    # The tensor units multiply the codes as int8 (BF16/FP16 x int8 and
+    # float x int8 into float): the tiles hold codes, nothing is converted.
+    h = _swap(h, "NAXTile<T, 2, 1> Ktile;", "NAXTile<int8_t, 2, 1> Ktile;")
+    h = _swap(h, "NAXTile<T, 1, 2> Vtile;", "NAXTile<int8_t, 1, 2> Vtile;")
+    # A thread's four columns of a fragment row are four consecutive codes:
+    # one 4-byte load instead of four byte loads.
+    loader = """
+template <short TR, short TC>
+METAL_FUNC void load_codes(
+    thread NAXTile<int8_t, TR, TC>& tile,
+    const device int8_t* src,
+    const int ld) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  OMLX_NAX_UNROLL
+  for (short fr = 0; fr < TR; fr++) {
+    OMLX_NAX_UNROLL
+    for (short fc = 0; fc < TC; fc++) {
+      thread auto& f = tile.frag_at(fr, fc);
+      OMLX_NAX_UNROLL
+      for (short i = 0; i < BaseNAXFrag::kElemRows; i++) {
+        const char4 w = char4(*(const device packed_char4*)(
+            src + (fr * 16 + sc.y + i * BaseNAXFrag::kElemRowsJump) * ld
+            + fc * 16 + sc.x));
+        f[i * 4 + 0] = w.x;
+        f[i * 4 + 1] = w.y;
+        f[i * 4 + 2] = w.z;
+        f[i * 4 + 3] = w.w;
+      }
+    }
+  }
+}
+
+"""
+    h = _swap(
+        h,
+        "template <\n    typename T,\n    int BQ,",
+        loader + "template <\n    typename T,\n    int BQ,",
+    )
+    h = _swap(
+        h,
+        "            Ktile.load(K + K_load_off, int(K_strides[2]));",
+        "            load_codes(Ktile, K + K_load_off, int(K_strides[2]));",
+    )
+    h = _swap(
+        h,
+        "            Vtile.load(V + V_load_off, int(V_strides[2]));",
+        "            load_codes(Vtile, V + V_load_off, int(V_strides[2]));",
+    )
+    h = _swap(
+        h,
+        "    StridePtr m_str,\n    MaskPtr mask,",
+        "    StridePtr m_str,\n    const device float* KS,\n"
+        "    const device float* VS,\n    StridePtr ks_str,\n"
+        "    StridePtr vs_str,\n    MaskPtr mask,",
+    )
+    h = _swap(
+        h,
+        "  const int64_t K_strides[3] = {k_str[0], k_str[1], k_str[2]};\n"
+        "  const int64_t V_strides[3] = {v_str[0], v_str[1], v_str[2]};\n",
+        "  // Word strides to byte strides: one int8 code per head dim.\n"
+        "  const int64_t K_strides[3] = {4 * k_str[0], 4 * k_str[1], 4 * k_str[2]};\n"
+        "  const int64_t V_strides[3] = {4 * v_str[0], 4 * v_str[1], 4 * v_str[2]};\n"
+        "  const int64_t KS_row = ks_str[2];\n"
+        "  const int64_t VS_row = vs_str[2];\n",
+    )
+    h = _swap(
+        h,
+        "  V += tidl.z * V_strides[0] + // Batch\n"
+        "      kv_head_idx * V_strides[1]; // Head\n",
+        "  V += tidl.z * V_strides[0] + // Batch\n"
+        "      kv_head_idx * V_strides[1]; // Head\n"
+        "  KS += tidl.z * ks_str[0] + kv_head_idx * ks_str[1];\n"
+        "  VS += tidl.z * vs_str[0] + kv_head_idx * vs_str[1];\n",
+    )
+    h = _swap(
+        h,
+        "  K += int64_t(kb_start) * BK * K_strides[2];\n"
+        "  V += int64_t(kb_start) * BK * V_strides[2];\n",
+        "  K += int64_t(kb_start) * BK * K_strides[2];\n"
+        "  V += int64_t(kb_start) * BK * V_strides[2];\n"
+        "  KS += int64_t(kb_start) * BK * KS_row;\n"
+        "  VS += int64_t(kb_start) * BK * VS_row;\n",
+    )
+    # Each thread's four columns of a fragment are consecutive keys, so their
+    # row scales come in one load (norms are contiguous along the keys).
+    col_scale = """
+    // Affine8 SCALE: row scales of this key block, one per score column.
+    OMLX_NAX_UNROLL
+    for (short ik = 0; ik < TK; ik++) {
+      const short c0 = ik * kU + sn;
+      float4 f;
+      if ((align_K || !is_last_k) && ROW == 1) {
+        f = float4(*(const device packed_float4*)(PTR + c0));
+      } else {
+        OMLX_NAX_UNROLL
+        for (short jj = 0; jj < 4; jj++) {
+          f[jj] = (align_K || !is_last_k || c0 + jj < params->kL_rem)
+              ? PTR[(c0 + jj) * ROW] : 0.0f;
+        }
+      }
+      f *= MUL;
+      OMLX_NAX_UNROLL
+      for (short iq = 0; iq < TQ; iq++) {
+        thread auto& fg = Stile.frag_at(iq, ik);
+        OMLX_NAX_UNROLL
+        for (short ii = 0; ii < stile_t::kFragThrRows; ii++) {
+          OMLX_NAX_UNROLL
+          for (short jj = 0; jj < stile_t::kFragThrCols; jj++) {
+            fg[ii * stile_t::kFragThrCols + jj] *= f[jj]QFAC;
+          }
+        }
+      }
+    }
+"""
+    # The key scales take the softmax scale along, replacing its own pass.
+    h = _swap(
+        h,
+        "    // Scale S\n"
+        "    OMLX_NAX_UNROLL\n"
+        "    for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {\n"
+        "      Stile.elems()[ii] *= float(scale2);\n"
+        "    }\n",
+        col_scale.replace("SCALE", "keys")
+        .replace("PTR", "KS")
+        .replace("ROW", "KS_row")
+        .replace("QFAC", " * qrow[iq * 2 + ii]")
+        .replace("MUL", "float(scale2)"),
+    )
+    h = _swap(
+        h,
+        "    Stile.template row_reduce<SumOp>(sum_score);\n",
+        "    Stile.template row_reduce<SumOp>(sum_score);\n"
+        + col_scale.replace("SCALE", "values")
+        .replace("PTR", "VS")
+        .replace("ROW", "VS_row")
+        .replace("QFAC", "")
+        .replace("MUL", "1.0f"),
+    )
+    h = _swap(
+        h,
+        "    K += BK * int(K_strides[2]);\n    V += BK * int(V_strides[2]);\n",
+        "    K += BK * int(K_strides[2]);\n    V += BK * int(V_strides[2]);\n"
+        "    KS += BK * KS_row;\n    VS += BK * VS_row;\n",
+    )
+    # Q @ K.T on int8 x int8 into int32 (the tensor units' fastest path):
+    # each query row arrives as int8 codes with one float32 scale (QS),
+    # applied with the key scales when the scores go back to float.
+    h = _swap(h, "    const device T* Q,\n", "    const device int8_t* Q,\n")
+    h = _swap(
+        h,
+        "    const device float* KS,\n",
+        "    const device float* QS,\n    const device float* KS,\n",
+    )
+    h = _swap(h, "NAXTile<T, TQ, TD> Qreg;", "NAXTile<int8_t, TQ, TD> Qreg;")
+    h = _swap(h, "NAXTile<T, 1, 1> Qtile;", "NAXTile<int8_t, 1, 1> Qtile;")
+    h = _swap(
+        h,
+        "    stile_t Stile;\n\n    Stile.clear();\n",
+        "    stile_t Stile;\n\n    Stile.clear();\n"
+        "    NAXTile<int32_t, TQ, TK> Sint;\n    Sint.clear();\n",
+    )
+    h = _swap(
+        h,
+        "              Stile.frag_at(iq, ik),\n"
+        "              Stile.frag_at(iq, ik + 1),\n"
+        "              Qtile.frag_at(0, 0),\n",
+        "              Sint.frag_at(iq, ik),\n"
+        "              Sint.frag_at(iq, ik + 1),\n"
+        "              Qtile.frag_at(0, 0),\n",
+    )
+    h = _swap(
+        h,
+        "        if constexpr (WN == 2) {\n          // Add the peer's partial scores",
+        "        // Exact int32 dot products to float (|s| < 2^24).\n"
+        "        OMLX_NAX_UNROLL\n"
+        "        for (short i = 0; i < stile_t::NAXFrag_t::kElemsPerFrag; i++) {\n"
+        "          Stile.frag_at(iq, ik)[i] = AccumType(Sint.frag_at(iq, ik)[i]);\n"
+        "          Stile.frag_at(iq, ik + 1)[i] =\n"
+        "              AccumType(Sint.frag_at(iq, ik + 1)[i]);\n"
+        "        }\n"
+        "        if constexpr (WN == 2) {\n"
+        "          // Add the peer's partial scores",
+    )
+    h = _swap(
+        h,
+        "  const short sn = simd_coord.x;\n",
+        "  const short sn = simd_coord.x;\n"
+        "  // This thread's query rows' int8 scales.\n"
+        "  float qrow[TQ * 2];\n"
+        "  OMLX_NAX_UNROLL\n"
+        "  for (short iq = 0; iq < TQ; iq++) {\n"
+        "    OMLX_NAX_UNROLL\n"
+        "    for (short ii = 0; ii < 2; ii++) {\n"
+        "      const int row = int(tid.x) * BQ + tm + iq * kU + ii * 8 + sm;\n"
+        "      qrow[iq * 2 + ii] = QS[(int64_t(tid.z) * params->H + tid.y) *\n"
+        "              params->qL + min(row, params->qL - 1)];\n"
+        "    }\n"
+        "  }\n",
+    )
+    return h
+
+
+_PACKED_SOURCE = _swap(
+    _SOURCE,
+    "      q, k, v, out,\n",
+    "      q, (const device int8_t*)k, (const device int8_t*)v, out,\n",
+)
+_PACKED_SOURCE = _swap(
+    _PACKED_SOURCE,
+    "      q_strides, k_strides, v_strides, mask_strides,\n",
+    "      q_strides, k_strides, v_strides, mask_strides,\n"
+    "      qs, ks, vs, ks_strides, vs_strides,\n",
+)
 
 
 def _flag(value: bool) -> str:
@@ -798,10 +1038,12 @@ def _kernel(
     wn: int = 1,
     has_band: bool = False,
     row_sinks: bool = False,
+    packed: bool = False,
 ):
     wm = _WM // wn
     source = (
-        _SOURCE.replace("{T}", _METAL_TYPES[dtype])
+        (_PACKED_SOURCE if packed else _SOURCE)
+        .replace("{T}", _METAL_TYPES[dtype])
         .replace("{BQ}", str(16 * wm))
         .replace("{BK}", str(_BK))
         .replace("{BD}", str(bd))
@@ -832,11 +1074,13 @@ def _kernel(
             row_sinks,
         )
     )
+    inputs = ["q", "k", "v", "mask", "sinks", "state", "params"]
     return mx.fast.metal_kernel(
-        name=f"omlx_nax_attention_v3_bd{bd}_bdv{bdv}_wn{wn}_{tag}",
-        input_names=["q", "k", "v", "mask", "sinks", "state", "params"],
+        name=f"omlx_nax_attention_v3_bd{bd}_bdv{bdv}_wn{wn}_{tag}"
+        + ("_affine8" if packed else ""),
+        input_names=inputs + (["qs", "ks", "vs"] if packed else []),
         output_names=["out", "state_out"],
-        header=_HEADER,
+        header=_packed_header() if packed else _HEADER,
         source=source,
         ensure_row_contiguous=False,
     )
@@ -881,7 +1125,18 @@ def _run(
 
 
 def _run_edges(
-    q, k, v, scale, mask, sinks, edges, wn, rel=None, left_padding=None, window=0
+    q,
+    k,
+    v,
+    scale,
+    mask,
+    sinks,
+    edges,
+    wn,
+    rel=None,
+    left_padding=None,
+    window=0,
+    scales=None,
 ) -> mx.array:
     """Dispatch the key blocks between consecutive ``edges`` in turn.
 
@@ -891,7 +1146,11 @@ def _run_edges(
     """
     B, H, qL, D = q.shape
     kL = k.shape[2]
-    DV = v.shape[3]
+    # ``scales`` (q, k, v row scales): q holds int8 codes, the output takes
+    # the band's dtype.
+    dt = rel.dtype if scales is not None else q.dtype
+    # ``scales``: affine8 rows, k and v hold four int8 codes per uint32 word.
+    DV = v.shape[3] * (4 if scales is not None else 1)
     do_causal = isinstance(mask, str)
     has_mask = isinstance(mask, mx.array)
     NK = (kL + _BK - 1) // _BK
@@ -904,15 +1163,15 @@ def _run_edges(
     has_band = rel is not None
     # Unused inputs get a one-element placeholder (never read).
     if has_band:
-        mask = mx.contiguous(rel.astype(q.dtype))
+        mask = mx.contiguous(rel.astype(dt))
     elif has_mask:
         mask = mx.broadcast_to(mask, (B, H, qL, kL))
     else:
         mask = mx.zeros((1,), dtype=mx.bool_)
     if has_sinks:
-        sinks = mx.contiguous(sinks.astype(q.dtype))
+        sinks = mx.contiguous(sinks.astype(dt))
     else:
-        sinks = mx.zeros((1,), dtype=q.dtype)
+        sinks = mx.zeros((1,), dtype=dt)
     # fp32 row state between passes: O accumulator, running max, running sum.
     # Passes in flight each hold their state until their command buffer ends:
     # about 3 GB per call from 128k keys at 8192 queries x 64 heads.
@@ -951,7 +1210,7 @@ def _run_edges(
             )
             params = mx.concatenate([params, pad.view(mx.uint8)])
         kernel = _kernel(
-            q.dtype,
+            dt,
             D,
             DV,
             # The banded kernel is always built for ragged tails: four
@@ -966,16 +1225,17 @@ def _run_edges(
             wn,
             has_band,
             has_band,
+            scales is not None,
         )
         out, state = kernel(
-            inputs=[q, k, v, mask, sinks, state, params],
+            inputs=[q, k, v, mask, sinks, state, params, *(scales or ())],
             grid=(NQ * _THREADS, H, B),
             threadgroup=(_THREADS, 1, 1),
             output_shapes=[
                 (B, qL, H, DV) if last else (1,),
                 (1,) if last else (state_size,),
             ],
-            output_dtypes=[q.dtype, mx.float32],
+            output_dtypes=[dt, mx.float32],
         )
         if has_band and not last and (i + 1) % _BANDED_EVAL_PASSES == 0:
             mx.eval(state)
@@ -1018,9 +1278,7 @@ def _self_check_passed() -> bool:
         logger.warning("NAX JIT attention disabled: self-check failed (%s)", exc)
         return False
     if not ok:
-        logger.warning(
-            "NAX JIT attention disabled: self-check error %.3g vs fp32", err
-        )
+        logger.warning("NAX JIT attention disabled: self-check error %.3g vs fp32", err)
         return False
     logger.info("NAX JIT attention (192/128 head dims) enabled")
     return True
@@ -1068,9 +1326,7 @@ def _banded_reference(q, k, v, rel, sink, scale, left_padding=None):
     Hk, kL = k.shape[1], k.shape[2]
     g, r = H // Hk, rel.shape[-1]
     qf = q.astype(mx.float32).reshape(B, Hk, g, qL, -1) * scale
-    s = (qf @ k.astype(mx.float32)[:, :, None].swapaxes(-1, -2)).reshape(
-        B, H, qL, kL
-    )
+    s = (qf @ k.astype(mx.float32)[:, :, None].swapaxes(-1, -2)).reshape(B, H, qL, kL)
     dist = (mx.arange(qL)[:, None] + (kL - qL)) - mx.arange(kL)[None]
     idx = mx.broadcast_to(mx.clip(dist, 0, r - 1), (B, H, qL, kL))
     bias = mx.take_along_axis(
@@ -1186,6 +1442,112 @@ def nax_banded_sink_attention(
         left_padding=left_padding,
         window=window,
     )
+
+
+def nax_banded_sink_attention_affine8(
+    queries: mx.array,
+    keys,
+    values,
+    rel: mx.array,
+    sink: mx.array,
+    *,
+    scale: float,
+    left_padding: Optional[mx.array] = None,
+) -> Optional[mx.array]:
+    """``nax_banded_sink_attention`` (full attention) over rotated affine8
+    states read in place, or None when unsupported.
+
+    ``queries`` [B, H, L, 128] float, rotated like the keys (quantized here
+    to int8 rows); ``keys`` / ``values``: states with ``indices``
+    [B, Hk, S, 32] uint32 (int8 codes) and ``norms`` [B, Hk, S] float32 row
+    scales; ``rel`` BF16/FP16 sets the output dtype. Returns the rotated
+    output.
+    """
+    if (
+        queries.shape[-1] != 128
+        or keys.indices.shape[-1] != 32
+        or values.indices.shape[-1] != 32
+        or keys.norms.dtype != mx.float32
+        or values.norms.dtype != mx.float32
+        or rel.dtype not in _METAL_TYPES
+        or queries.shape[2] <= 8
+        or not banded_check_passed(rel.dtype)
+        or not affine8_check_passed(rel.dtype)
+    ):
+        return None
+    return _run_banded_affine8(
+        queries, keys, values, rel, sink, scale, left_padding=left_padding
+    )
+
+
+def _run_banded_affine8(
+    q, keys, values, rel, sink, scale, pass_keys=None, left_padding=None
+):
+    B, H, qL, _ = q.shape
+    k, v = keys.indices, values.indices
+    q = q.astype(mx.float32)
+    # One scale per query row, symmetric int8 codes.
+    qs = mx.maximum(mx.abs(q).max(axis=-1), 1e-30) / 127.0
+    q = mx.round(q / qs[..., None]).astype(mx.int8)
+    NK = (k.shape[2] + _BK - 1) // _BK
+    edges = _pass_edges(
+        B * H, NK, _BANDED_PASS_KEYS if pass_keys is None else pass_keys, 0
+    )
+    return _run_edges(
+        q,
+        k,
+        v,
+        scale,
+        "causal",
+        mx.contiguous(sink.astype(rel.dtype)),
+        edges,
+        2,
+        rel=rel,
+        left_padding=left_padding,
+        scales=(mx.contiguous(qs), keys.norms, values.norms),
+    )
+
+
+@lru_cache(maxsize=None)
+def affine8_check_passed(dtype: mx.Dtype = mx.bfloat16) -> bool:
+    """Check the affine8 kernel once per dtype against the BF16 kernel over
+    the same codes times scales (dequantized), with one and several passes."""
+    if not _nax_available() or dtype not in _METAL_TYPES:
+        return False
+    try:
+        key = mx.random.key(80808)
+        kq, kk, kv, kr, ks, kn = mx.random.split(key, 6)
+        q = (0.5 * mx.random.normal((2, 4, 100, 128), key=kq)).astype(dtype)
+        codes_k = mx.random.randint(-127, 128, (2, 2, 300, 128), key=kk).astype(mx.int8)
+        codes_v = mx.random.randint(-127, 128, (2, 2, 300, 128), key=kv).astype(mx.int8)
+        nk = mx.random.uniform(0.001, 0.01, (2, 2, 300), key=kn)
+        nv = mx.random.uniform(0.001, 0.01, (2, 2, 300), key=ks)
+        rel = mx.random.normal((2, 100, 4, 48), key=kr).astype(dtype)
+        sink = mx.random.normal((2, 100, 4), key=ks).astype(dtype)
+        lp = mx.array([0, 37], dtype=mx.int32)
+
+        class _St:
+            def __init__(self, codes, norms):
+                self.indices = mx.contiguous(codes).view(mx.uint32)
+                self.norms = norms
+
+        ksx, vsx = _St(codes_k, nk), _St(codes_v, nv)
+        kd = (codes_k.astype(mx.float32) * nk[..., None]).astype(dtype)
+        vd = (codes_v.astype(mx.float32) * nv[..., None]).astype(dtype)
+        scale = 128**-0.5
+        one = _run_banded_affine8(q, ksx, vsx, rel, sink, scale, 0, lp)
+        many = _run_banded_affine8(q, ksx, vsx, rel, sink, scale, 96, lp)
+        ref = _banded_reference(q, kd, vd, rel, sink, scale, lp)
+        err = mx.abs(many.astype(mx.float32) - ref).max().item()
+        ok = err < 2e-2 and bool(mx.array_equal(many, one).item())
+    except Exception as exc:  # noqa: BLE001 - any failure disables the route
+        logger.warning("NAX affine8 attention disabled: self-check failed (%s)", exc)
+        return False
+    if not ok:
+        logger.warning("NAX affine8 attention disabled: self-check error %.3g", err)
+        return False
+    logger.info("NAX affine8 attention (128-wide heads, %s) enabled", dtype)
+    return True
 
 
 def uses_key_passes(queries: mx.array, keys: mx.array) -> bool:

@@ -418,3 +418,86 @@ def test_wide_heads_batch_verify_reads_ragged_rows_without_realigning(monkeypatc
         assert diff < 1e-3
     assert (2, block) in calls and (2, 1) in calls
     assert not aligned
+
+
+@pytest.mark.parametrize("s, length", [(300, 64), (1100, 300), (9000, 200)])
+@pytest.mark.parametrize("padded", [False, True])
+def test_nax_affine8_prefill_matches_the_bf16_kernel_over_the_dequantized_rows(
+    s, length, padded
+):
+    """The int8 NAX kernel matches the BF16 one over the same int8 values."""
+    from omlx.utils import nax_attention
+
+    if not nax_attention.banded_check_passed(mx.bfloat16):
+        pytest.skip("no NAX GPU")
+    assert nax_attention.affine8_check_passed(mx.bfloat16)
+    hq, hkv, r = 24, 8, 64
+    cache, ks, vs = _states(hkv, s, seed=11)
+    qr = cache.key_codec.prepare_queries(mx.random.normal((1, hq, length, 128)) * 2)
+    qr = qr.astype(mx.bfloat16)
+    rel = mx.random.normal((1, length, hq, r)).astype(mx.bfloat16)
+    sink = mx.random.normal((1, length, hq)).astype(mx.bfloat16)
+    lp = mx.array([5], dtype=mx.int32) if padded else None
+    got = nax_attention.nax_banded_sink_attention_affine8(
+        qr, ks, vs, rel, sink, scale=128**-0.5, left_padding=lp
+    )
+    k = cache.key_codec.dequantize_rotated(ks, mx.float32)
+    v = cache.value_codec.dequantize_rotated(vs, mx.float32)
+    # The kernel runs the queries as int8 rows; the reference uses the same
+    # codes, so this checks the kernel and not the query rounding.
+    q32 = qr.astype(mx.float32)
+    qs = mx.maximum(mx.abs(q32).max(axis=-1, keepdims=True), 1e-30) / 127.0
+    qr = (mx.round(q32 / qs) * qs).astype(mx.bfloat16)
+    want = kernels._masked_attention(
+        qr.astype(mx.float32),
+        k,
+        v,
+        rel.astype(mx.float32),
+        sink.astype(mx.float32),
+        128**-0.5,
+        0,
+        lp,
+    )
+    bf16 = nax_attention.nax_banded_sink_attention(
+        qr,
+        k.astype(mx.bfloat16),
+        v.astype(mx.bfloat16),
+        rel,
+        sink,
+        scale=128**-0.5,
+        left_padding=lp,
+    )
+    floor = mx.abs(bf16.astype(mx.float32) - want).max().item()
+    err = mx.abs(got.astype(mx.float32) - want).max().item()
+    # Codes and int32 dot products are exact, so the int8 kernel is no
+    # further from fp32 than the BF16 kernel over the same values.
+    assert err <= max(1.25 * floor, 2e-3), (err, floor)
+
+
+def test_wide_heads_prefill_reads_the_codes(monkeypatch):
+    from omlx.patches.inkling2 import fused
+    from omlx.utils import nax_attention
+
+    if not nax_attention.banded_check_passed(mx.bfloat16):
+        pytest.skip("no NAX GPU")
+    calls = []
+    real = nax_attention.nax_banded_sink_attention_affine8
+    monkeypatch.setattr(
+        nax_attention,
+        "nax_banded_sink_attention_affine8",
+        lambda *a, **kw: (calls.append(a[0].shape[2]), real(*a, **kw))[1],
+    )
+    model = _inkling2_tiny(**_WIDE)
+    ids = mx.random.randint(0, 300, (1, 96))
+    kernel, dequant = model.make_cache(), model.make_cache()
+    model(ids[:, :24], cache=kernel)
+    model(ids[:, :24], cache=dequant)
+    _pack(kernel)
+    _pack(dequant)
+    got = model(ids[:, 24:96], cache=kernel)[..., :300]
+    monkeypatch.setattr(
+        nax_attention, "nax_banded_sink_attention_affine8", lambda *a, **kw: None
+    )
+    want = model(ids[:, 24:96], cache=dequant)[..., :300]
+    assert calls and set(calls) == {72}
+    assert mx.abs(got - want).max().item() < 5e-2
