@@ -1079,33 +1079,29 @@ METAL_FUNC void load_codes_tg(
         "    const int is_last_k = (kb == (params->NK_aligned));\n",
         """    const int is_last_k = (kb == (params->NK_aligned));
 
-    // Stage this block's K and V codes: 32 rows x 128 bytes each, one
-    // 32-byte quarter row per thread (128 threads), zeros past the keys.
-    // Rows are copied whole; with the head-dim split each simdgroup then
-    // reads its half (K and V point at that half).
+    // Stage this block's K and V codes: BK rows x 128 bytes each in 16-byte
+    // pieces spread over the threadgroup, zeros past the keys. Rows are
+    // copied whole; with the head-dim split each simdgroup then reads its
+    // half (K and V point at that half). Prefetching the next block into
+    // registers during the compute measured slower (register pressure).
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
+      constexpr int NT = WM * WN * 32;
       const int t = int(simd_group_id) * 32 + int(simd_lane_id);
-      const int row = t >> 2;
-      const int part = (t & 3) * 32;
-      uint4 k0 = uint4(0), k1 = uint4(0), v0 = uint4(0), v1 = uint4(0);
-      if (align_K || !is_last_k || row < params->kL_rem) {
-        const device uint4* kp =
-            (const device uint4*)(K - d_part * (BD / WN) + row * K_strides[2] + part);
-        const device uint4* vp =
-            (const device uint4*)(V - d_part * (BDV / WN) + row * V_strides[2] + part);
-        k0 = kp[0];
-        k1 = kp[1];
-        v0 = vp[0];
-        v1 = vp[1];
+      const device int8_t* kb0 = K - d_part * (BD / WN);
+      const device int8_t* vb0 = V - d_part * (BDV / WN);
+      OMLX_NAX_UNROLL
+      for (int c = t; c < BK * 8; c += NT) {
+        const int row = c >> 3;
+        const int part = (c & 7) * 16;
+        uint4 kw = uint4(0), vw = uint4(0);
+        if (align_K || !is_last_k || row < params->kL_rem) {
+          kw = *(const device uint4*)(kb0 + row * K_strides[2] + part);
+          vw = *(const device uint4*)(vb0 + row * V_strides[2] + part);
+        }
+        *(threadgroup uint4*)(KVs + row * 144 + part) = kw;
+        *(threadgroup uint4*)(KVs + (BK + row) * 144 + part) = vw;
       }
-      threadgroup uint4* kd = (threadgroup uint4*)(KVs + row * 144 + part);
-      threadgroup uint4* vd =
-          (threadgroup uint4*)(KVs + (BK + row) * 144 + part);
-      kd[0] = k0;
-      kd[1] = k1;
-      vd[0] = v0;
-      vd[1] = v1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 """,
@@ -1147,6 +1143,8 @@ METAL_FUNC void load_codes_tg(
 _AFFINE8_PV = "bf16"  # P @ V left operand: "bf16" or "float"
 _AFFINE8_WN = 1
 _AFFINE8_TQ = 1
+# Simdgroups per threadgroup (8: 122 ms, 16: 143 ms at 128k keys).
+_AFFINE8_WM = 4
 _PACKED_SOURCE = _swap(
     _SOURCE,
     "  omlx_nax::attention_nax_bdv<",
@@ -1191,7 +1189,7 @@ def _kernel(
     row_sinks: bool = False,
     packed: bool = False,
 ):
-    wm = _WM // wn
+    wm = (_AFFINE8_WM if packed else _WM) // wn
     source = (
         (_PACKED_SOURCE if packed else _SOURCE)
         .replace("{T}", _METAL_TYPES[dtype])
@@ -1307,7 +1305,9 @@ def _run_edges(
     NK = (kL + _BK - 1) // _BK
     NK_aligned = kL // _BK
     n_pass = len(edges) - 1
-    bq = 16 * (_WM // wn) * (_AFFINE8_TQ if scales is not None else 1)
+    wm_all = _AFFINE8_WM if scales is not None else _WM
+    threads = 32 * wm_all
+    bq = 16 * (wm_all // wn) * (_AFFINE8_TQ if scales is not None else 1)
     NQ = (qL + bq - 1) // bq
     NQ_aligned = qL // bq
     has_sinks = sinks is not None
@@ -1380,8 +1380,8 @@ def _run_edges(
         )
         out, state = kernel(
             inputs=[q, k, v, mask, sinks, state, params, *(scales or ())],
-            grid=(NQ * _THREADS, H, B),
-            threadgroup=(_THREADS, 1, 1),
+            grid=(NQ * threads, H, B),
+            threadgroup=(threads, 1, 1),
             output_shapes=[
                 (B, qL, H, DV) if last else (1,),
                 (1,) if last else (state_size,),
