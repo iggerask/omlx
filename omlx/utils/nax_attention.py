@@ -788,12 +788,14 @@ def _swap(source: str, old: str, new: str) -> str:
     return source.replace(old, new)
 
 
-def _packed_header() -> str:
+def _packed_header(pv: str | None = None) -> str:
     """``_HEADER`` over rotated affine8 keys and values read in place.
 
     K and V rows are int8 codes (four per uint32 word, dimension order) with
-    one float32 scale per row. The tiles hold the codes and the tensor units
-    multiply them as int8, and the scales are folded into the softmax: a key row's scale multiplies
+    one float32 scale per row. The tiles hold the codes: Q @ K.T runs int8 x
+    int8 into int32 (queries quantized per row), P @ V runs BF16/FP16
+    probabilities x int8 codes into float, and the scales are folded into
+    the softmax: a key row's scale multiplies
     its score column before the bias band, a value row's scale multiplies
     its probability column after the row sum, before P @ V. So no
     dequantized copy of the cache is built.
@@ -804,8 +806,8 @@ def _packed_header() -> str:
         "    const device T* K,\n    const device T* V,\n",
         "    const device int8_t* K,\n    const device int8_t* V,\n",
     )
-    # The tensor units multiply the codes as int8 (BF16/FP16 x int8 and
-    # float x int8 into float): the tiles hold codes, nothing is converted.
+    # The key and value tiles hold the codes as they are stored; the tensor
+    # units take int8 operands directly (see the Q and P swaps below).
     h = _swap(h, "NAXTile<T, 2, 1> Ktile;", "NAXTile<int8_t, 2, 1> Ktile;")
     h = _swap(h, "NAXTile<T, 1, 2> Vtile;", "NAXTile<int8_t, 1, 2> Vtile;")
     # A thread's four columns of a fragment row are four consecutive codes:
@@ -1003,11 +1005,160 @@ METAL_FUNC void load_codes(
         "    }\n"
         "  }\n",
     )
+    pv = _AFFINE8_PV if pv is None else pv
+    if pv == "bf16":
+        # P as T (BF16/FP16) x int8 value codes into float.
+        h = _swap(
+            h,
+            "    // Update O\n",
+            "    NAXTile<T, TQ, TK> Pt;\n"
+            "    OMLX_NAX_UNROLL\n"
+            "    for (short i = 0; i < Pt.kElemsPerTile; i++) {\n"
+            "      Pt.elems()[i] = T(Stile.elems()[i]);\n"
+            "    }\n\n"
+            "    // Update O\n",
+        )
+        h = _swap(
+            h,
+            "              Otile.frag_at(iq, id + 1),\n"
+            "              Stile.frag_at(iq, ik),\n",
+            "              Otile.frag_at(iq, id + 1),\n"
+            "              Pt.frag_at(iq, ik),\n",
+        )
+    # TQ query fragments per simdgroup: each loaded key and value tile feeds
+    # TQ matmuls instead of one.
+    h = _swap(
+        h,
+        '  static_assert(BQ == WM * kU, "One 16-row fragment per row group");\n',
+        '  static_assert(BQ % (WM * kU) == 0, "Whole 16-row fragments per row group");\n',
+    )
+    h = _swap(h, "  constexpr int TQ = 1;\n", f"  constexpr int TQ = {_AFFINE8_TQ};\n")
+    # Each key block's K and V codes are copied once per threadgroup into
+    # threadgroup memory (rows padded to 144 bytes against bank conflicts)
+    # and every simdgroup reads its fragments there: a quarter of the cache
+    # traffic of per-simdgroup device loads, which bound the tensor units.
+    tg_loader = """
+template <short TR, short TC>
+METAL_FUNC void load_codes_tg(
+    thread NAXTile<int8_t, TR, TC>& tile,
+    const threadgroup int8_t* src,
+    const int ld) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  OMLX_NAX_UNROLL
+  for (short fr = 0; fr < TR; fr++) {
+    OMLX_NAX_UNROLL
+    for (short fc = 0; fc < TC; fc++) {
+      thread auto& f = tile.frag_at(fr, fc);
+      OMLX_NAX_UNROLL
+      for (short i = 0; i < BaseNAXFrag::kElemRows; i++) {
+        const char4 w = *(const threadgroup char4*)(
+            src + (fr * 16 + sc.y + i * BaseNAXFrag::kElemRowsJump) * ld
+            + fc * 16 + sc.x);
+        f[i * 4 + 0] = w.x;
+        f[i * 4 + 1] = w.y;
+        f[i * 4 + 2] = w.z;
+        f[i * 4 + 3] = w.w;
+      }
+    }
+  }
+}
+
+"""
+    h = _swap(
+        h,
+        "template <short TR, short TC>\nMETAL_FUNC void load_codes(",
+        tg_loader + "template <short TR, short TC>\nMETAL_FUNC void load_codes(",
+    )
+    h = _swap(
+        h,
+        "    threadgroup AccumType* xchg,\n",
+        "    threadgroup AccumType* xchg,\n    threadgroup int8_t* KVs,\n",
+    )
+    h = _swap(
+        h,
+        "    const int is_last_k = (kb == (params->NK_aligned));\n",
+        """    const int is_last_k = (kb == (params->NK_aligned));
+
+    // Stage this block's K and V codes: 32 rows x 128 bytes each, one
+    // 32-byte quarter row per thread (128 threads), zeros past the keys.
+    // Rows are copied whole; with the head-dim split each simdgroup then
+    // reads its half (K and V point at that half).
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+      const int t = int(simd_group_id) * 32 + int(simd_lane_id);
+      const int row = t >> 2;
+      const int part = (t & 3) * 32;
+      uint4 k0 = uint4(0), k1 = uint4(0), v0 = uint4(0), v1 = uint4(0);
+      if (align_K || !is_last_k || row < params->kL_rem) {
+        const device uint4* kp =
+            (const device uint4*)(K - d_part * (BD / WN) + row * K_strides[2] + part);
+        const device uint4* vp =
+            (const device uint4*)(V - d_part * (BDV / WN) + row * V_strides[2] + part);
+        k0 = kp[0];
+        k1 = kp[1];
+        v0 = vp[0];
+        v1 = vp[1];
+      }
+      threadgroup uint4* kd = (threadgroup uint4*)(KVs + row * 144 + part);
+      threadgroup uint4* vd =
+          (threadgroup uint4*)(KVs + (BK + row) * 144 + part);
+      kd[0] = k0;
+      kd[1] = k1;
+      vd[0] = v0;
+      vd[1] = v1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+""",
+    )
+    h = _swap(
+        h,
+        "          if (!align_K && is_last_k) {\n"
+        "            Ktile.load_rows(\n"
+        "                K + K_load_off, int(K_strides[2]), lim_rows_k - ik * kU);\n"
+        "          } else {\n"
+        "            load_codes(Ktile, K + K_load_off, int(K_strides[2]));\n"
+        "          }\n",
+        "          (void)K_load_off;\n"
+        "          load_codes_tg(\n"
+        "              Ktile, KVs + ik * kU * 144 + d_part * (BD / WN) + id * kU, 144);\n",
+    )
+    h = _swap(
+        h,
+        "          if (!align_K && is_last_k) {\n"
+        "            Vtile.load_rows(\n"
+        "                V + V_load_off, int(V_strides[2]), lim_rows_k - ik * kU);\n"
+        "          } else {\n"
+        "            load_codes(Vtile, V + V_load_off, int(V_strides[2]));\n"
+        "          }\n",
+        "          (void)V_load_off;\n"
+        "          load_codes_tg(\n"
+        "              Vtile,\n"
+        "              KVs + (BK + ik * kU) * 144 + d_part * (BDV / WN) + id * kU,\n"
+        "              144);\n",
+    )
     return h
 
 
+# Tuning switches of the affine8 kernel (measured, see _run_banded_affine8).
+# Measured on M5 Pro, 2048 queries over 32k / 128k keys (dequantize + BF16
+# kernel: 40 / 160 ms): P as BF16 without the head-dim split 33 / 128 ms;
+# P as float 34 / 135; the split costs 3-7%; P as per-block int8 codes
+# 36 / 143 (split) and 50 / 201 (unsplit): the rescaling outweighs the matmul.
+_AFFINE8_PV = "bf16"  # P @ V left operand: "bf16" or "float"
+_AFFINE8_WN = 1
+_AFFINE8_TQ = 1
 _PACKED_SOURCE = _swap(
     _SOURCE,
+    "  omlx_nax::attention_nax_bdv<",
+    "  threadgroup int8_t kv_tg[2 * {BK} * 144];\n  omlx_nax::attention_nax_bdv<",
+)
+_PACKED_SOURCE = _swap(
+    _PACKED_SOURCE,
+    "      mask, sinks, state, state_out, xchg,\n",
+    "      mask, sinks, state, state_out, xchg, kv_tg,\n",
+)
+_PACKED_SOURCE = _swap(
+    _PACKED_SOURCE,
     "      q, k, v, out,\n",
     "      q, (const device int8_t*)k, (const device int8_t*)v, out,\n",
 )
@@ -1044,7 +1195,7 @@ def _kernel(
     source = (
         (_PACKED_SOURCE if packed else _SOURCE)
         .replace("{T}", _METAL_TYPES[dtype])
-        .replace("{BQ}", str(16 * wm))
+        .replace("{BQ}", str(16 * wm * (_AFFINE8_TQ if packed else 1)))
         .replace("{BK}", str(_BK))
         .replace("{BD}", str(bd))
         .replace("{BDV}", str(bdv))
@@ -1156,7 +1307,7 @@ def _run_edges(
     NK = (kL + _BK - 1) // _BK
     NK_aligned = kL // _BK
     n_pass = len(edges) - 1
-    bq = 16 * (_WM // wn)
+    bq = 16 * (_WM // wn) * (_AFFINE8_TQ if scales is not None else 1)
     NQ = (qL + bq - 1) // bq
     NQ_aligned = qL // bq
     has_sinks = sinks is not None
@@ -1501,7 +1652,7 @@ def _run_banded_affine8(
         "causal",
         mx.contiguous(sink.astype(rel.dtype)),
         edges,
-        2,
+        _AFFINE8_WN,
         rel=rel,
         left_padding=left_padding,
         scales=(mx.contiguous(qs), keys.norms, values.norms),
