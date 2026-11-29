@@ -4143,7 +4143,7 @@ class Scheduler:
         return detected
 
     def _packed_kv_on_dense_model(self) -> bool:
-        """A dense-attention model keeps a packed scheme it dequantizes on read.
+        """A dense-attention model keeps a packed scheme its attention reads.
 
         Its stage adapters (the prefill helper's) still exchange dense K/V.
         """
@@ -4176,7 +4176,7 @@ class Scheduler:
             not in (getattr(model, "quantized_kv_schemes", None) or ())
         ):
             # The model's own attention kernels read dense keys and values,
-            # apart from any packed schemes it names as dequantized on read.
+            # apart from any packed schemes it names as read by its attention.
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")

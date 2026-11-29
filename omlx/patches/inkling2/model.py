@@ -1476,7 +1476,8 @@ class Inkling2TextModel(nn.Module):
 
 class Model(nn.Module):
     # The attention kernels read dense keys and values, so packed caches stay
-    # off except for the schemes ``attend`` dequantizes as it reads them.
+    # off except for the schemes ``attend`` reads: affine8, through int8 kernels
+    # that read the codes in place (dequantizing where those don't apply).
     dense_kv_attention = True
     quantized_kv_schemes = QUANTIZED_KV_SCHEMES
     # Verify windows up to the compiled width keep the compiled forward, and

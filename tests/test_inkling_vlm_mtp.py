@@ -1768,10 +1768,10 @@ def test_inkling2_thinking_switch_reaches_the_template_effort(kwargs, effort):
     [("affine8", 8.0, True), ("affine4", 4.0, False), ("turboquant", 4.0, False)],
 )
 @pytest.mark.parametrize("engine", ["text", "vlm"])
-def test_inkling2_packs_kv_only_in_the_schemes_attend_dequantizes(
+def test_inkling2_packs_kv_only_in_the_schemes_attend_reads(
     mock_tokenizer, engine, scheme, bits, eligible
 ):
-    """Its kernels read dense keys; ``attend`` dequantizes affine8 as it reads.
+    """Its kernels read dense keys; ``attend`` reads affine8.
 
     Any other packed cache would fail on the first forward, so it stays dense.
     """
@@ -2262,8 +2262,9 @@ def test_inkling2_ragged_batch_rollback_matches_realigned_rows():
 
 
 @pytest.mark.parametrize("kv", ["mixed", "affine8"])
-def test_inkling2_ragged_batch_rollback_keeps_each_row_exact(kv, monkeypatch):
-    """Rows rolled back by different counts decode on as each row does alone. ``mixed`` (packed affine layers and one BF16 layer, as
+def test_inkling2_ragged_batch_rollback_keeps_each_rows_tokens(kv, monkeypatch):
+    """Rows rolled back by different counts keep their tokens and decode on as
+    each row does alone. ``mixed`` (packed affine layers and one BF16 layer, as
     turboquant's skip_last) does it without realigning the banks: every layer
     reads its own rows' ends. ``affine8``: the batch rollback trims the packed
     rows once (it once trimmed them again in the model's rollback)."""
@@ -2275,7 +2276,7 @@ def test_inkling2_ragged_batch_rollback_keeps_each_row_exact(kv, monkeypatch):
     from omlx.patches.qwen35_verify_qmm import apply_verify_qmm_patch
 
     if mx.default_device() != mx.gpu:
-        pytest.skip("row-exact projections run on the GPU")
+        pytest.skip("the affine8 kernels run on the GPU")
     apply_verify_qmm_patch()
     model = _bf16(
         _inkling2_tiny(
@@ -2287,7 +2288,10 @@ def test_inkling2_ragged_batch_rollback_keeps_each_row_exact(kv, monkeypatch):
         )
     )
     nn.quantize(
-        model, group_size=64, bits=8, class_predicate=lambda _, m: isinstance(m, nn.Linear)
+        model,
+        group_size=64,
+        bits=8,
+        class_predicate=lambda _, m: isinstance(m, nn.Linear),
     )
     mx.eval(model.parameters())
     assert fused_batch._reads_own_row_ends(model)

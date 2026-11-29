@@ -506,7 +506,6 @@ def test_nax_affine8_prefill_matches_the_bf16_kernel_over_the_dequantized_rows(
 
 
 def test_wide_heads_prefill_reads_the_codes(monkeypatch):
-    from omlx.patches.inkling2 import fused
     from omlx.utils import nax_attention
 
     if not nax_attention.banded_check_passed(mx.bfloat16):

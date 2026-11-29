@@ -249,7 +249,7 @@ class VLMModelAdapter(nn.Module):
 
     @property
     def quantized_kv_schemes(self) -> frozenset:
-        """Packed KV schemes the language model dequantizes as it reads them."""
+        """Packed KV schemes the language model's attention reads."""
         return frozenset(getattr(self._language_model, "quantized_kv_schemes", ()))
 
     @property

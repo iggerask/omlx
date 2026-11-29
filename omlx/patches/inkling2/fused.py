@@ -382,7 +382,7 @@ def _packed_block(q, keys, values, rel, sink, scale, lp, ends):
     halves = 1 if length <= _ROWS else 2
     rows = mx.stack([lp, mx.array(ends, dtype=mx.int32)], axis=1).reshape(-1)
     dims = mx.concatenate([mx.array([nsplit], dtype=mx.int32), rows])
-    part = _kernel(
+    (part,) = _kernel(
         "long_attention_affine8",
         _packed_source(_ATTN_SOURCE),
         ["q", "k", "v", "ks", "vs", "rel", "dims", "scale"],
@@ -414,8 +414,8 @@ def _packed_block(q, keys, values, rel, sink, scale, lp, ends):
         threadgroup=(32 * _NSG, 1, 1),
         output_shapes=[(b, hq, length, nsplit, d + 2)],
         output_dtypes=[mx.float32],
-    )[0]
-    return _kernel(
+    )
+    (out,) = _kernel(
         "long_attention_affine8_merge",
         _packed_merge_source(_MERGE_SOURCE),
         ["part", "sink"],
@@ -427,7 +427,8 @@ def _packed_block(q, keys, values, rel, sink, scale, lp, ends):
         threadgroup=(32 * _MERGE_NSG, 1, 1),
         output_shapes=[(b, hq, length, d)],
         output_dtypes=[q.dtype],
-    )[0]
+    )
+    return out
 
 
 def long_decode_attention(q, k, v, rel, sink, *, scale, left_padding=None):
@@ -799,7 +800,7 @@ def long_decode_attention_packed_nax(
         output_shapes=[(b, hq, length, nsplit, d + 2)],
         output_dtypes=[mx.float32],
     )[0]
-    return _kernel(
+    (out,) = _kernel(
         "long_attention_affine8_merge",
         _packed_merge_source(_MERGE_SOURCE),
         ["part", "sink"],
@@ -811,7 +812,8 @@ def long_decode_attention_packed_nax(
         threadgroup=(32 * _MERGE_NSG, 1, 1),
         output_shapes=[(b, hq, length, d)],
         output_dtypes=[mx.float32],
-    )[0]
+    )
+    return out
 
 
 _nax_verify_ok = None
