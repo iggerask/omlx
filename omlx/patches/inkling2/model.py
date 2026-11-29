@@ -1482,6 +1482,11 @@ class Model(nn.Module):
     # Verify windows up to the compiled width keep the compiled forward, and
     # mtp_partial_rollback recuts the conv tails for any rejected count.
     _omlx_mtp_max_verify_rows = _COMPILED_MAX_TOKENS
+    # Every attention layer reads its own rows' ends: BF16 layers their
+    # deferred tails, packed affine layers each row's written end, sliding
+    # windows their own tails. A mixed batch (turboquant_skip_last) keeps its
+    # ragged rows in place instead of realigning all banks each cycle.
+    _omlx_mtp_layers_read_row_ends = True
 
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -1669,6 +1674,10 @@ class Model(nn.Module):
             if kv is None:
                 if not windows.trim(conv, rejected):
                     return False
+            elif getattr(kv, "is_speculating", False):
+                # The batch rollback (fused_batch._ragged_trim_rows) already
+                # dropped each row's rejected tokens from this cache.
+                pass
             elif kv.trim(common) != common:
                 return False
             elif any(extra):

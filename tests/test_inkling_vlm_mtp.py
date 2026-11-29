@@ -2259,3 +2259,80 @@ def test_inkling2_ragged_batch_rollback_matches_realigned_rows():
     got, want = model(block, cache=ragged), model(block, cache=aligned)
     assert not _inkling2_ragged(model, ragged)
     assert mx.allclose(got[..., :300], want[..., :300], atol=5e-2).item()
+
+
+@pytest.mark.parametrize("kv", ["mixed", "affine8"])
+def test_inkling2_ragged_batch_rollback_keeps_each_row_exact(kv, monkeypatch):
+    """Rows rolled back by different counts decode on as each row does alone. ``mixed`` (packed affine layers and one BF16 layer, as
+    turboquant's skip_last) does it without realigning the banks: every layer
+    reads its own rows' ends. ``affine8``: the batch rollback trims the packed
+    rows once (it once trimmed them again in the model's rollback)."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import KVCache
+
+    from omlx.affine4 import Affine8KVCache
+    from omlx.patches.mlx_lm_mtp import fused_batch
+    from omlx.patches.qwen35_verify_qmm import apply_verify_qmm_patch
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("row-exact projections run on the GPU")
+    apply_verify_qmm_patch()
+    model = _bf16(
+        _inkling2_tiny(
+            num_experts_per_tok=8,
+            sliding_window_size=16,
+            rel_extent=16,
+            head_dim=128,
+            **_TINY_LOOPCD,
+        )
+    )
+    nn.quantize(
+        model, group_size=64, bits=8, class_predicate=lambda _, m: isinstance(m, nn.Linear)
+    )
+    mx.eval(model.parameters())
+    assert fused_batch._reads_own_row_ends(model)
+    realigned = []
+    monkeypatch.setattr(fused_batch, "_align_mixed_rows", lambda c: realigned.append(c))
+    ids = mx.random.randint(0, 300, (2, 80))
+    lengths, rounds, block = (41, 9), ([1, 5], [6, 0], [2, 3]), 7
+
+    def prefilled(row, n):
+        cache = model.make_cache()
+        plain = [i for i, c in enumerate(cache) if type(c) is KVCache]
+        for i in plain[:-1] if kv == "mixed" else plain:
+            cache[i] = Affine8KVCache(bits=8)
+        model(ids[row : row + 1, :n], cache=cache)
+        mx.eval([c.state for c in cache])
+        return cache
+
+    joined = []
+    for a, b in zip(prefilled(0, lengths[0]), prefilled(1, lengths[1])):
+        if hasattr(a, "offset"):
+            joined.append(type(a).merge([a, b]))
+        else:
+            a.extend(b)
+            joined.append(a)
+    assert fused_batch._ragged_mixed_with_plain_kv(joined) == (kv == "mixed")
+    starts = list(lengths)
+    for accepted in rounds:
+        tokens = mx.stack([ids[row, s : s + block] for row, s in enumerate(starts)])
+        out = model(tokens, cache=joined, return_hidden=True, capture_layer_ids=[5])
+        with fused_batch._ragged_trim_rows(joined, accepted, block - 1):
+            model.rollback_speculative_cache(joined, out.gdn_states, accepted, block)
+        fused_batch._settle_mixed_rows(model, joined)
+        starts = [s + a + 1 for s, a in zip(starts, accepted)]
+    assert not realigned
+    # Every packed layer holds each row's consumed tokens, no fewer: a second
+    # trim in the model's rollback once dropped depth - accepted more per cycle.
+    packed = [c for c in joined if isinstance(c, Affine8KVCache)]
+    assert packed and all(c.offset.tolist() == starts for c in packed)
+    nxt = mx.stack([ids[row, s : s + 1] for row, s in enumerate(starts)])
+    got = model(nxt, cache=joined)
+    for row, end in enumerate(starts):
+        # Alone, the accepted tokens are decoded one at a time: a verify row
+        # has the bits of that decode step, not of a prefill chunk.
+        cache = prefilled(row, lengths[row])
+        for t in range(lengths[row], end):
+            model(ids[row : row + 1, t : t + 1], cache=cache)
+        alone = model(nxt[row : row + 1], cache=cache)
+        assert mx.allclose(got[row], alone[0], atol=5e-2).item(), row

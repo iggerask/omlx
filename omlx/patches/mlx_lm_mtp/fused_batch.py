@@ -119,6 +119,34 @@ def _align_mixed_rows_if_needed(caches) -> bool:
     return True
 
 
+def _reads_own_row_ends(model) -> bool:
+    """Whether every attention layer of ``model`` reads its own rows' ends
+    (``_omlx_mtp_layers_read_row_ends``), so a mixed batch needs no common
+    column: there is no shared mask to fit."""
+    for candidate in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        if getattr(candidate, "_omlx_mtp_layers_read_row_ends", False):
+            return True
+    return False
+
+
+def _settle_mixed_rows(model, caches) -> None:
+    """Prepare a mixed batch for its next forward.
+
+    Models with one mask for every attention layer get their row ends
+    realigned when the layers disagree. Models whose layers read their own
+    row ends only drop the deferred-tail columns every row shares: realigning
+    there moves every layer's whole KV bank for nothing.
+    """
+    if _reads_own_row_ends(model):
+        _trim_common_tail(caches)
+    else:
+        _align_mixed_rows_if_needed(caches)
+
+
 def _trim_common_tail(caches) -> None:
     """Drop the deferred-tail columns every row shares.
 
@@ -356,7 +384,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         cache = bg._merge_row_caches([row.prompt_cache for _, row, _ in rows])
     if whole_batch and _ragged_mixed_with_plain_kv(cache):
         # A filter, extend or outside read may have realigned the plain layer.
-        _align_mixed_rows_if_needed(cache)
+        _settle_mixed_rows(batch.model, cache)
     uids = [state.uid for _, _, state in rows]
     bg._set_batched_mrope_deltas(batch, uids)
     inputs = mx.stack(
@@ -474,7 +502,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         with _ragged_trim_rows(cache, accepted_rows, depth):
             batch.model.rollback_speculative_cache(cache, gdn, accepted_rows, depth + 1)
         if _ragged_mixed_with_plain_kv(cache):
-            _align_mixed_rows_if_needed(cache)
+            _settle_mixed_rows(batch.model, cache)
         commit_ms = (time.perf_counter() - started) * 1000 / len(rows)
         for (index, row, _), (_, finish) in zip(rows, deferred):
             bg._set_singleton_mrope_delta(row)
