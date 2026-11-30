@@ -807,3 +807,51 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     batch.extend(Affine8KVCache.merge([joiner]))
     assert batch._row_ends is None
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+def test_prefill_reserve_sizes_packed_state_once(cache_class):
+    """A prompt's packed state is allocated once; later chunks write in place
+    and the cache holds what an unreserved cache holds."""
+    from mlx_vlm.turboquant import _state_length
+
+    cache, ref = cache_class(), cache_class()
+    first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
+    cache.update_and_fetch(*first)
+    ref.update_and_fetch(*first)
+    assert cache.prefill_capacity_bytes(400) > 0
+    mx.eval(cache.reserve_prefill_capacity(400))
+    assert _state_length(cache.keys) >= 400
+    assert cache.prefill_capacity_bytes(400) == 0
+    assert cache.reserve_prefill_capacity(400) == []
+    keys = cache.keys
+    for i, start in enumerate(range(3, 400, 37)):
+        n = min(37, 400 - start)
+        chunk = random((1, 2, n, 128), seed=10 + i), random((1, 2, n, 128), seed=50 + i)
+        cache.update_and_fetch(*chunk)
+        ref.update_and_fetch(*chunk)
+    assert cache.keys is keys
+    for got, want in zip(cache.state, ref.state):
+        for a, b in zip(got, want):
+            assert mx.array_equal(a, b)
+    per_token = cache.prefill_spare_bytes() // (_state_length(cache.keys) - 400 or 1)
+    assert cache.prefill_spare_bytes() == (_state_length(cache.keys) - 400) * per_token
+
+
+def test_scheduler_reserves_affine_prefill_capacity(monkeypatch):
+    """The scheduler's prefill reserve sizes affine caches through their hook."""
+    from types import SimpleNamespace
+
+    from mlx_vlm.turboquant import _state_length
+
+    from omlx.scheduler import Scheduler
+
+    monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 0)
+    fake = SimpleNamespace(_stream=mx.default_stream(mx.default_device()))
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 5, 128), seed=3), random((1, 2, 5, 128), seed=4)
+    )
+    assert Scheduler._reserve_prefill_capacity(fake, [cache], 3000) == 1
+    assert _state_length(cache.keys) >= 3000
+    assert Scheduler._reserve_prefill_capacity(fake, [cache], 3000) == 0

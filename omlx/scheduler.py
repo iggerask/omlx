@@ -5899,8 +5899,8 @@ class Scheduler:
         into a new buffer, and each old copy stays in the MLX pool. Head
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
-        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache) are
-        sized the same way.
+        ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
+        affine4/affine8 packed caches) are sized the same way.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must

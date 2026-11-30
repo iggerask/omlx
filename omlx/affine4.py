@@ -10,11 +10,13 @@ from mlx_vlm.turboquant import (
     TurboQuantMSEState,
     _pack_lowbit,
     _QuantizedStateProxy,
+    _reserve_state_capacity,
     _rht_forward,
     _rht_inverse,
     _rht_sign_vector,
     _rotation_matrix,
     _state_length,
+    _state_nbytes,
     _unpack_lowbit,
 )
 
@@ -1049,6 +1051,43 @@ class Affine4KVCache(TurboQuantKVCache):
     @property
     def cache_step(self):
         return _growth_step(_state_length(self.keys) if self.keys is not None else 0)
+
+    def _bytes_per_token(self) -> int:
+        capacity = _state_length(self.keys)
+        state_bytes = _state_nbytes(self.keys) + _state_nbytes(self.values)
+        return state_bytes // max(1, capacity)
+
+    def prefill_capacity_bytes(self, tokens: int) -> int:
+        """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
+        if self.keys is None or not isinstance(self.offset, int):
+            return 0
+        rows = int(tokens) - _state_length(self.keys)
+        return rows * self._bytes_per_token() if rows > 0 else 0
+
+    def prefill_spare_bytes(self) -> int:
+        """Bytes of packed capacity beyond the tokens written so far."""
+        if self.keys is None or not isinstance(self.offset, int):
+            return 0
+        return (_state_length(self.keys) - self.offset) * self._bytes_per_token()
+
+    def reserve_prefill_capacity(self, tokens: int) -> list:
+        """Size the packed state for a known prompt length in one allocation.
+
+        Affine caches take prompt chunks in their packed form, and each growth
+        step copies the whole state into a new buffer and leaves the old one in
+        the MLX pool at a size no later request matches (a 124k Inkling 2
+        prompt: ~1000 copies, 31 GB pooled). Returns the arrays to evaluate.
+        """
+        if not self.prefill_capacity_bytes(tokens):
+            return []
+        tokens = int(tokens)
+        self.keys = _reserve_state_capacity(
+            self.keys, self.offset, tokens, self.cache_step
+        )
+        self.values = _reserve_state_capacity(
+            self.values, self.offset, tokens, self.cache_step
+        )
+        return [*self.keys, *self.values]
 
     @classmethod
     def _contiguous_packed_state(cls, state):

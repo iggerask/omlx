@@ -531,3 +531,50 @@ def test_wide_heads_prefill_reads_the_codes(monkeypatch):
     want = model(ids[:, 24:96], cache=dequant)[..., :300]
     assert calls and set(calls) == {72}
     assert mx.abs(got - want).max().item() < 5e-2
+
+
+@pytest.mark.parametrize("route", ["nax", "dequantize"])
+def test_prefill_reserve_keeps_every_logit(monkeypatch, route):
+    """A packed cache sized for the whole prompt up front (the scheduler's
+    prefill reserve) gives the logits of one that grows step by step, on the
+    int8 NAX prefill and on the dequantizing path; the latter dequantizes the
+    written rows, not the reserved allocation."""
+    from omlx.utils import nax_attention
+
+    if route == "nax" and not nax_attention.banded_check_passed(mx.bfloat16):
+        pytest.skip("no NAX GPU")
+    read = []
+    if route == "dequantize":
+        monkeypatch.setattr(
+            nax_attention, "nax_banded_sink_attention_affine8", lambda *a, **kw: None
+        )
+        from omlx.affine4 import Affine8Codec
+
+        codec = Affine8Codec
+        real = codec.dequantize_rotated
+
+        def spy(self, state, dtype):
+            read.append(state.norms.shape[2])
+            return real(self, state, dtype)
+
+        monkeypatch.setattr(codec, "dequantize_rotated", spy)
+    model = _inkling2_tiny(**_WIDE)
+    ids = mx.random.randint(0, 300, (1, 200))
+
+    def run(reserve):
+        cache = model.make_cache()
+        model(ids[:, :24], cache=cache)
+        _pack(cache)
+        if reserve:
+            for c in _packed(cache):
+                mx.eval(c.reserve_prefill_capacity(4000))
+        out = [model(ids[:, s : s + 32], cache=cache) for s in range(24, 184, 32)]
+        out += [model(ids[:, t : t + 1], cache=cache) for t in range(184, 192)]
+        return mx.concatenate([o[..., :300] for o in out], axis=1)
+
+    want = run(False)
+    read.clear()
+    got = run(True)
+    assert mx.array_equal(got, want)
+    if route == "dequantize":
+        assert read and max(read) < 4000

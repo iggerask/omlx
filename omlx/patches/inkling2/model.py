@@ -973,11 +973,19 @@ class Inkling2Attention(nn.Module):
                     dtype
                 )
         n = ks.norms.shape[2]
-        # Dequantize the whole allocated buffer, then slice: its shape only
-        # changes when the cache grows, so MLX reuses one buffer per size
-        # instead of caching a new one for every decode step.
-        k = kv.key_codec.dequantize_rotated(kv._unwrap(kv.keys), dtype)[:, :, :n]
-        v = kv.value_codec.dequantize_rotated(kv._unwrap(kv.values), dtype)[:, :, :n]
+        # Dequantize up to the written length rounded up to the cache's growth
+        # step, then slice: the shape changes once per step rather than every
+        # decode step, so MLX reuses one buffer per size. Not the whole
+        # allocation: a prompt reserves it up front (reserve_prefill_capacity).
+        from ...turboquant_kv import _growth_step, _slice_state, _state_length
+
+        keys, values = kv._unwrap(kv.keys), kv._unwrap(kv.values)
+        step = _growth_step(n)
+        rows = min(_state_length(keys), -(-n // step) * step)
+        k = kv.key_codec.dequantize_rotated(_slice_state(keys, rows), dtype)[:, :, :n]
+        v = kv.value_codec.dequantize_rotated(_slice_state(values, rows), dtype)[
+            :, :, :n
+        ]
         q = kv.key_codec.prepare_queries(q).astype(q.dtype)
         out = self._long_attention(q, k, v, rel, sink, left_padding)
         if out is None:
